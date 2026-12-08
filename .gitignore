@@ -1,0 +1,17 @@
+# Secrets: never commit these
+.env
+secrets/
+*.pem
+*.key
+
+# Your financial data
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
