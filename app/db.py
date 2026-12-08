@@ -3,10 +3,11 @@ import sqlite3
 from pathlib import Path
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS enrollments (
-    id TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS items (
+    id TEXT PRIMARY KEY,                    -- Plaid item_id (one bank login)
     institution TEXT NOT NULL,
     token_encrypted TEXT NOT NULL,
+    cursor TEXT,                            -- /transactions/sync position
     status TEXT NOT NULL DEFAULT 'ok',      -- ok | error
     status_detail TEXT,
     last_synced_at TEXT,
@@ -14,7 +15,7 @@ CREATE TABLE IF NOT EXISTS enrollments (
 );
 CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY,
-    enrollment_id TEXT NOT NULL REFERENCES enrollments(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     type TEXT,
     subtype TEXT,
@@ -28,8 +29,8 @@ CREATE TABLE IF NOT EXISTS transactions (
     description TEXT NOT NULL,
     merchant TEXT NOT NULL,
     amount REAL NOT NULL,                   -- negative = money out
-    status TEXT,
-    teller_category TEXT,
+    status TEXT,                            -- posted | pending
+    bank_category TEXT,                     -- Plaid's category, e.g. FOOD_AND_DRINK_RESTAURANT
     auto_category TEXT NOT NULL,
     user_category TEXT                      -- set when you change it by hand
 );

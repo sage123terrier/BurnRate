@@ -1,100 +1,90 @@
-"""Pull accounts and transactions from Teller into SQLite."""
+"""Pull accounts and transactions from Plaid into SQLite."""
 import logging
 import sqlite3
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from .categorize import auto_category, clean_merchant
+from .plaid import PlaidClient, PlaidError
 from .security import TokenVault
-from .teller import TellerClient, TellerError
 
-log = logging.getLogger("budget.sync")
-
-
-def normalize_amount(raw: str, account_type: str | None) -> float:
-    """Store every amount as: negative = money out, positive = money in.
-
-    Teller reports credit-card purchases as positive balances owed, so
-    credit-account amounts are flipped. Depository accounts already use
-    negative for money out.
-    """
-    value = float(raw)
-    return -value if (account_type or "").lower() == "credit" else value
+log = logging.getLogger("burnrate.sync")
 
 
-def save_enrollment(conn: sqlite3.Connection, vault: TokenVault, enrollment_id: str,
-                    institution: str, access_token: str) -> None:
+def normalize_amount(plaid_amount: float) -> float:
+    """Plaid: positive = money out. BurnRate stores negative = money out."""
+    return -float(plaid_amount)
+
+
+def save_item(conn: sqlite3.Connection, vault: TokenVault, item_id: str, institution: str, access_token: str) -> None:
     conn.execute(
-        """INSERT INTO enrollments (id, institution, token_encrypted, status)
-           VALUES (?, ?, ?, 'ok')
+        """INSERT INTO items (id, institution, token_encrypted, status) VALUES (?, ?, ?, 'ok')
            ON CONFLICT(id) DO UPDATE SET token_encrypted=excluded.token_encrypted,
                institution=excluded.institution, status='ok', status_detail=NULL""",
-        (enrollment_id, institution, vault.encrypt(access_token)),
+        (item_id, institution, vault.encrypt(access_token)),
     )
     conn.commit()
 
 
-def sync_enrollment(conn: sqlite3.Connection, vault: TokenVault, client: TellerClient,
-                    enrollment_id: str, history_days: int = 365) -> int:
-    row = conn.execute("SELECT * FROM enrollments WHERE id = ?", (enrollment_id,)).fetchone()
+def _upsert_tx(conn: sqlite3.Connection, t: dict) -> None:
+    pfc = t.get("personal_finance_category") or {}
+    description = t.get("original_description") or t.get("name") or t.get("merchant_name") or ""
+    conn.execute(
+        """INSERT INTO transactions (id, account_id, date, description, merchant, amount, status,
+                                     bank_category, auto_category)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET date=excluded.date, description=excluded.description,
+               merchant=excluded.merchant, amount=excluded.amount, status=excluded.status,
+               bank_category=excluded.bank_category, auto_category=excluded.auto_category""",
+        (t["transaction_id"], t["account_id"], t["date"], description,
+         clean_merchant(description, t.get("merchant_name")), normalize_amount(t["amount"]),
+         "pending" if t.get("pending") else "posted", pfc.get("detailed") or pfc.get("primary"),
+         auto_category(description, pfc.get("primary"), pfc.get("detailed"))),
+    )
+
+
+def sync_item(conn: sqlite3.Connection, vault: TokenVault, client: PlaidClient, item_id: str) -> int:
+    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
     if row is None:
-        raise KeyError(enrollment_id)
+        raise KeyError(item_id)
     token = vault.decrypt(row["token_encrypted"])
-    start = date.today() - timedelta(days=history_days)
-    count = 0
     try:
         for acct in client.accounts(token):
             conn.execute(
-                """INSERT INTO accounts (id, enrollment_id, name, type, subtype, last_four, institution)
+                """INSERT INTO accounts (id, item_id, name, type, subtype, last_four, institution)
                    VALUES (?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET name=excluded.name, type=excluded.type,
                        subtype=excluded.subtype, last_four=excluded.last_four""",
-                (acct["id"], enrollment_id, acct.get("name", "Account"), acct.get("type"),
-                 acct.get("subtype"), acct.get("last_four"),
-                 (acct.get("institution") or {}).get("name", row["institution"])),
+                (acct["account_id"], item_id, acct.get("name") or acct.get("official_name") or "Account",
+                 acct.get("type"), acct.get("subtype"), acct.get("mask"), row["institution"]),
             )
-            txns = client.transactions(token, acct["id"], start)
-            # Pending charges can change id when they post, so replace them each sync.
-            conn.execute("DELETE FROM transactions WHERE account_id = ? AND status = 'pending'", (acct["id"],))
-            for t in txns:
-                details = t.get("details") or {}
-                counterparty = (details.get("counterparty") or {}).get("name")
-                teller_cat = details.get("category")
-                conn.execute(
-                    """INSERT INTO transactions (id, account_id, date, description, merchant, amount,
-                                                 status, teller_category, auto_category)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(id) DO UPDATE SET date=excluded.date, description=excluded.description,
-                           amount=excluded.amount, status=excluded.status,
-                           teller_category=excluded.teller_category, auto_category=excluded.auto_category,
-                           merchant=excluded.merchant""",
-                    (t["id"], acct["id"], t["date"], t.get("description", ""),
-                     clean_merchant(t.get("description", ""), counterparty),
-                     normalize_amount(t["amount"], acct.get("type")), t.get("status"),
-                     teller_cat, auto_category(t.get("description", ""), teller_cat)),
-                )
-                count += 1
+        added, modified, removed, cursor = client.sync_transactions(token, row["cursor"])
+        for t in added + modified:
+            _upsert_tx(conn, t)
+        for r in removed:  # e.g. a pending charge that has now posted under a new id
+            conn.execute("DELETE FROM transactions WHERE id = ?", (r["transaction_id"],))
         conn.execute(
-            "UPDATE enrollments SET status='ok', status_detail=NULL, last_synced_at=? WHERE id=?",
-            (datetime.now(timezone.utc).isoformat(timespec="seconds"), enrollment_id),
+            "UPDATE items SET cursor=?, status='ok', status_detail=NULL, last_synced_at=? WHERE id=?",
+            (cursor or row["cursor"], datetime.now(timezone.utc).isoformat(timespec="seconds"), item_id),
         )
         conn.commit()
-    except TellerError as exc:
+    except PlaidError as exc:
         conn.rollback()
-        if exc.enrollment_broken:
-            conn.execute("UPDATE enrollments SET status='error', status_detail=? WHERE id=?",
-                         ("Bank link needs to be reconnected (" + exc.code + ")", enrollment_id))
+        if exc.item_broken:
+            conn.execute("UPDATE items SET status='error', status_detail=? WHERE id=?",
+                         (f"Bank link needs to be reconnected ({exc.code})", item_id))
             conn.commit()
-            log.warning("Enrollment %s disconnected: %s", enrollment_id, exc.code)
+            log.warning("Item %s needs reconnecting: %s", item_id, exc.code)
         raise
-    log.info("Synced enrollment %s: %d transactions", enrollment_id, count)
+    count = len(added) + len(modified)
+    log.info("Synced item %s: %d new/updated, %d removed", item_id, count, len(removed))
     return count
 
 
-def sync_all(conn: sqlite3.Connection, vault: TokenVault, client: TellerClient, history_days: int) -> dict:
+def sync_all(conn: sqlite3.Connection, vault: TokenVault, client: PlaidClient) -> dict:
     results = {}
-    for (eid,) in conn.execute("SELECT id FROM enrollments").fetchall():
+    for (item_id,) in conn.execute("SELECT id FROM items").fetchall():
         try:
-            results[eid] = sync_enrollment(conn, vault, client, eid, history_days)
-        except TellerError as exc:
-            results[eid] = f"error: {exc.code}"
+            results[item_id] = sync_item(conn, vault, client, item_id)
+        except PlaidError as exc:
+            results[item_id] = f"error: {exc.code}"
     return results

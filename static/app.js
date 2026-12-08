@@ -161,13 +161,13 @@ async function changeCategory(t, category) {
 
 // ---------- bank links ----------
 async function renderLinks() {
-  const links = await api("/api/enrollments");
+  const links = await api("/api/items");
   const ul = document.getElementById("links");
   ul.replaceChildren();
   const broken = links.filter((l) => l.status === "error");
   const banner = document.getElementById("banner");
   banner.classList.toggle("hidden", broken.length === 0);
-  banner.textContent = broken.length ? `${broken[0].institution}: ${broken[0].status_detail}. Tap "Link bank" to reconnect.` : "";
+  banner.textContent = broken.length ? `${broken[0].institution}: ${broken[0].status_detail}. Tap "Reconnect" below.` : "";
 
   if (!links.length) ul.append(el("li", { className: "muted", textContent: "None yet." }));
   for (const l of links) {
@@ -175,41 +175,51 @@ async function renderLinks() {
     const info = el("div", {}, el("div", { textContent: l.institution }),
       el("div", { className: l.status === "error" ? "status-error" : "muted small",
         textContent: l.status === "error" ? l.status_detail : when }));
-    const remove = el("button", { className: "ghost", textContent: "Remove" });
-    remove.onclick = () => {
-      toast(`Remove ${l.institution} and its transactions from this app?`, "Remove", async () => {
-        await api(`/api/enrollments/${encodeURIComponent(l.id)}`, { method: "DELETE" });
+    const buttons = el("div", { className: "actions" });
+    if (l.status === "error") {
+      buttons.append(el("button", { textContent: "Reconnect", onclick: () => openPlaid(l.id) }));
+    }
+    buttons.append(el("button", { className: "ghost", textContent: "Remove", onclick: () => {
+      toast(`Remove ${l.institution}? Its data is deleted here and its Plaid access is revoked. ` +
+            `On the free Trial plan this does not free up a link slot.`, "Remove", async () => {
+        await api(`/api/items/${encodeURIComponent(l.id)}`, { method: "DELETE" });
         await refresh();
-        toast("Removed. Also revoke access in your bank's settings.");
+        toast("Removed.");
       });
-    };
-    ul.append(el("li", {}, info, remove));
+    } }));
+    ul.append(el("li", {}, info, buttons));
   }
 }
 
-function openTeller() {
-  const cfg = state.config;
-  if (!cfg.applicationId) { toast("Add TELLER_APPLICATION_ID to .env first."); return; }
-  if (typeof TellerConnect === "undefined") { toast("Teller Connect didn't load. Check your connection."); return; }
-  const connect = TellerConnect.setup({
-    applicationId: cfg.applicationId,
-    environment: cfg.environment,
-    products: ["transactions", "balance"],
-    selectAccount: "multiple",
-    onSuccess: async (enrollment) => {
-      toast("Linked. Pulling transactions…");
+async function openPlaid(reconnectItemId) {
+  if (typeof Plaid === "undefined") { toast("Plaid Link didn't load. Check your connection."); return; }
+  let token;
+  try {
+    const q = reconnectItemId ? `?item_id=${encodeURIComponent(reconnectItemId)}` : "";
+    token = (await api(`/api/link-token${q}`, { method: "POST" })).link_token;
+  } catch (e) { toast(e.message); return; }
+
+  const handler = Plaid.create({
+    token,
+    onSuccess: async (publicToken, metadata) => {
       try {
-        const r = await api("/api/enrollments", { method: "POST", body: JSON.stringify({
-          accessToken: enrollment.accessToken,
-          enrollmentId: enrollment.enrollment.id,
-          institution: enrollment.enrollment.institution.name,
-        }) });
-        toast(`Imported ${r.transactions} transactions.`);
+        if (reconnectItemId) {
+          await api(`/api/items/${encodeURIComponent(reconnectItemId)}/reconnected`, { method: "POST" });
+          toast("Reconnected.");
+        } else {
+          toast("Linked. Pulling transactions…");
+          const r = await api("/api/items", { method: "POST", body: JSON.stringify({
+            public_token: publicToken,
+            institution: (metadata.institution && metadata.institution.name) || "Bank",
+          }) });
+          toast(r.transactions ? `Imported ${r.transactions} transactions.`
+            : "Linked. Your bank is still preparing history; tap Sync in a minute.");
+        }
       } catch (e) { toast(e.message); }
       await refresh();
     },
   });
-  connect.open();
+  handler.open();
 }
 
 // ---------- state ----------
@@ -256,10 +266,14 @@ async function init() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => { state.q = e.target.value.trim(); refresh(); }, 250);
   });
-  document.getElementById("link-btn").onclick = openTeller;
+  document.getElementById("link-btn").onclick = () => openPlaid();
   document.getElementById("sync-btn").onclick = async (e) => {
     e.target.disabled = true; e.target.textContent = "Syncing…";
-    try { await api("/api/sync", { method: "POST" }); toast("Up to date."); }
+    try {
+      const r = await api("/api/sync", { method: "POST" });
+      const errs = Object.values(r).filter((v) => typeof v === "string");
+      toast(errs.length ? "Some banks need reconnecting." : "Up to date.");
+    }
     catch (err) { toast(err.message); }
     e.target.disabled = false; e.target.textContent = "Sync";
     refresh();

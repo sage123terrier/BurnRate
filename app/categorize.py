@@ -3,7 +3,7 @@
 Priority (highest first):
   1. A category you set by hand on that transaction
   2. A merchant rule you created ("always put CHIPOTLE in Dining")
-  3. Teller's own category for the transaction
+  3. Plaid's own category for the transaction (personal_finance_category)
   4. Keyword matching on the description
   5. "Other"
 """
@@ -28,35 +28,33 @@ CATEGORIES = [
 # Categories that are not "spending" (kept out of the charts)
 NON_SPENDING = {"Income", "Transfers & Payments"}
 
-TELLER_MAP = {
-    "dining": "Dining",
-    "bar": "Dining",
-    "groceries": "Groceries",
-    "transport": "Transportation",
-    "transportation": "Transportation",
-    "fuel": "Transportation",
-    "shopping": "Shopping",
-    "clothing": "Shopping",
-    "electronics": "Shopping",
-    "home": "Shopping",
-    "office": "Shopping",
-    "entertainment": "Entertainment",
-    "sport": "Entertainment",
-    "utilities": "Bills & Utilities",
-    "phone": "Bills & Utilities",
-    "insurance": "Bills & Utilities",
-    "tax": "Bills & Utilities",
-    "service": "Bills & Utilities",
-    "software": "Subscriptions",
-    "health": "Health",
-    "accommodation": "Travel",
-    "education": "Education",
-    "income": "Income",
-    "loan": "Transfers & Payments",
-    "investment": "Transfers & Payments",
-    "charity": "Other",
-    "advertising": "Other",
-    "general": None,  # too vague; fall through to keywords
+# Plaid personal_finance_category: specific "detailed" values first, then the broad "primary" ones
+PLAID_DETAILED = {
+    "FOOD_AND_DRINK_GROCERIES": "Groceries",
+    "GENERAL_SERVICES_EDUCATION": "Education",
+    "GENERAL_SERVICES_INSURANCE": "Bills & Utilities",
+    "GENERAL_SERVICES_AUTOMOTIVE": "Transportation",
+    "GENERAL_MERCHANDISE_PHARMACIES_AND_SUPPLEMENTS": "Health",
+    "ENTERTAINMENT_TV_AND_MOVIES": "Subscriptions",
+    "ENTERTAINMENT_MUSIC_AND_AUDIO": "Subscriptions",
+}
+PLAID_PRIMARY = {
+    "FOOD_AND_DRINK": "Dining",
+    "TRANSPORTATION": "Transportation",
+    "TRAVEL": "Travel",
+    "GENERAL_MERCHANDISE": "Shopping",
+    "HOME_IMPROVEMENT": "Shopping",
+    "ENTERTAINMENT": "Entertainment",
+    "RENT_AND_UTILITIES": "Bills & Utilities",
+    "BANK_FEES": "Bills & Utilities",
+    "GOVERNMENT_AND_NON_PROFIT": "Other",
+    "MEDICAL": "Health",
+    "PERSONAL_CARE": "Health",
+    "INCOME": "Income",
+    "TRANSFER_IN": "Transfers & Payments",
+    "TRANSFER_OUT": "Transfers & Payments",
+    "LOAN_PAYMENTS": "Transfers & Payments",
+    "GENERAL_SERVICES": None,  # too broad; fall through to keywords
 }
 
 KEYWORDS: list[tuple[str, str]] = [
@@ -94,12 +92,12 @@ def clean_merchant(description: str, counterparty: str | None = None) -> str:
     return (name or description.strip()).upper()[:60]
 
 
-def auto_category(description: str, teller_category: str | None) -> str:
-    # Keyword rules for transfers/payments win, so a card payment Teller calls "general" never counts as spending
+def auto_category(description: str, primary: str | None = None, detailed: str | None = None) -> str:
+    # Keyword rules for transfers/payments win, so a card payment is never counted as spending
     for pattern, category in _COMPILED[:2]:
         if pattern.search(description):
             return category
-    mapped = TELLER_MAP.get((teller_category or "").lower())
+    mapped = PLAID_DETAILED.get(detailed or "") or PLAID_PRIMARY.get(primary or "")
     if mapped:
         return mapped
     for pattern, category in _COMPILED:

@@ -24,10 +24,9 @@ def _load_dotenv(path: Path) -> None:
 
 @dataclass(frozen=True)
 class Settings:
-    teller_application_id: str
-    teller_environment: str  # sandbox | development | production
-    teller_cert_path: str | None
-    teller_key_path: str | None
+    plaid_client_id: str
+    plaid_secret: str
+    plaid_env: str  # sandbox | production
     encryption_key: str
     password_hash: str
     db_path: str
@@ -38,23 +37,22 @@ class Settings:
 
 def load_settings() -> Settings:
     _load_dotenv(ROOT / ".env")
-    env = os.environ.get("TELLER_ENVIRONMENT", "sandbox").lower()
-    if env not in {"sandbox", "development", "production"}:
-        raise RuntimeError("TELLER_ENVIRONMENT must be sandbox, development or production")
+    env = os.environ.get("PLAID_ENV", "sandbox").lower()
+    if env not in {"sandbox", "production"}:
+        raise RuntimeError("PLAID_ENV must be sandbox or production")
     settings = Settings(
-        teller_application_id=os.environ.get("TELLER_APPLICATION_ID", ""),
-        teller_environment=env,
-        teller_cert_path=os.environ.get("TELLER_CERT_PATH") or None,
-        teller_key_path=os.environ.get("TELLER_KEY_PATH") or None,
+        plaid_client_id=os.environ.get("PLAID_CLIENT_ID", ""),
+        plaid_secret=os.environ.get("PLAID_SECRET", ""),
+        plaid_env=env,
         encryption_key=os.environ.get("ENCRYPTION_KEY", ""),
         password_hash=os.environ.get("APP_PASSWORD_HASH", ""),
-        db_path=os.environ.get("DB_PATH", str(ROOT / "data" / "budget.db")),
+        db_path=os.environ.get("DB_PATH", str(ROOT / "data" / f"burnrate-{env}.db")),
         sync_interval_hours=float(os.environ.get("SYNC_INTERVAL_HOURS", "6")),
         secure_cookies=os.environ.get("SECURE_COOKIES", "false").lower() == "true",
         history_days=int(os.environ.get("HISTORY_DAYS", "365")),
     )
     if not settings.encryption_key or not settings.password_hash:
         raise RuntimeError("Missing ENCRYPTION_KEY or APP_PASSWORD_HASH. Run: python scripts/setup.py")
-    if env != "sandbox" and not (settings.teller_cert_path and settings.teller_key_path):
-        raise RuntimeError("Real bank connections need TELLER_CERT_PATH and TELLER_KEY_PATH (mTLS).")
+    if not settings.plaid_client_id or not settings.plaid_secret:
+        raise RuntimeError("Missing PLAID_CLIENT_ID or PLAID_SECRET. Run: python scripts/setup.py")
     return settings

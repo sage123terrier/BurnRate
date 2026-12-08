@@ -32,7 +32,7 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 class TokenVault:
-    """Encrypts Teller access tokens before they touch the database."""
+    """Encrypts Plaid access tokens before they touch the database."""
 
     def __init__(self, key: str):
         self._fernet = Fernet(key.encode())

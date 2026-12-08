@@ -18,21 +18,21 @@ from . import db as dbmod
 from .categorize import CATEGORIES, NON_SPENDING
 from .config import ROOT, Settings, load_settings
 from .security import LoginLimiter, Sessions, TokenVault, verify_password
-from .sync import save_enrollment, sync_all, sync_enrollment
-from .teller import TellerClient, TellerError
+from .plaid import PlaidClient, PlaidError
+from .sync import save_item, sync_all, sync_item
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("budget")
+log = logging.getLogger("burnrate")
 
 STATIC = ROOT / "static"
 COOKIE = "budget_session"
 
 CSP = "; ".join([
     "default-src 'self'",
-    "script-src 'self' https://cdn.teller.io",
-    "frame-src https://teller.io https://*.teller.io",
-    "connect-src 'self' https://*.teller.io",
-    "img-src 'self' data: https://*.teller.io",
+    "script-src 'self' https://cdn.plaid.com",
+    "frame-src https://cdn.plaid.com https://*.plaid.com",
+    "connect-src 'self' https://*.plaid.com",
+    "img-src 'self' data: https://*.plaid.com",
     "style-src 'self' 'unsafe-inline'",
     "frame-ancestors 'none'",
     "base-uri 'none'",
@@ -48,9 +48,8 @@ class LoginBody(BaseModel):
     password: str = Field(max_length=200)
 
 
-class EnrollmentBody(BaseModel):
-    accessToken: str = Field(min_length=5, max_length=500)
-    enrollmentId: str = Field(min_length=3, max_length=200)
+class LinkBody(BaseModel):
+    public_token: str = Field(min_length=5, max_length=500)
     institution: str = Field(default="Bank", max_length=200)
 
 
@@ -59,19 +58,20 @@ class CategoryBody(BaseModel):
     apply_to_merchant: bool = False
 
 
-def create_app(settings: Settings | None = None, teller: TellerClient | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, plaid: PlaidClient | None = None) -> FastAPI:
     settings = settings or load_settings()
     conn = dbmod.connect(settings.db_path)
     vault = TokenVault(settings.encryption_key)
-    client = teller or TellerClient(settings.teller_cert_path, settings.teller_key_path)
+    client = plaid or PlaidClient(settings.plaid_client_id, settings.plaid_secret, settings.plaid_env)
     sessions, limiter = Sessions(), LoginLimiter()
     sync_lock = asyncio.Lock()
+    background: set[asyncio.Task] = set()
 
-    async def run_sync(enrollment_id: str | None = None):
+    async def run_sync(item_id: str | None = None):
         async with sync_lock:
-            if enrollment_id:
-                return await asyncio.to_thread(sync_enrollment, conn, vault, client, enrollment_id, settings.history_days)
-            return await asyncio.to_thread(sync_all, conn, vault, client, settings.history_days)
+            if item_id:
+                return await asyncio.to_thread(sync_item, conn, vault, client, item_id)
+            return await asyncio.to_thread(sync_all, conn, vault, client)
 
     async def periodic_sync():
         while True:
@@ -87,6 +87,8 @@ def create_app(settings: Settings | None = None, teller: TellerClient | None = N
         yield
         if task:
             task.cancel()
+        for t in background:
+            t.cancel()
         client.close()
         conn.close()
 
@@ -151,30 +153,76 @@ def create_app(settings: Settings | None = None, teller: TellerClient | None = N
     # ---------- bank links ----------
     @app.get("/api/config", dependencies=auth)
     def config():
-        return {"applicationId": settings.teller_application_id,
-                "environment": settings.teller_environment,
-                "categories": CATEGORIES}
+        return {"environment": settings.plaid_env, "categories": CATEGORIES}
 
-    @app.get("/api/enrollments", dependencies=auth)
-    def enrollments():
+    @app.post("/api/link-token", dependencies=auth)
+    def link_token(item_id: str | None = None):
+        """Start Plaid Link. With item_id, re-authenticates an existing link ("update mode")."""
+        access_token = None
+        if item_id:
+            row = conn.execute("SELECT token_encrypted FROM items WHERE id = ?", (item_id,)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Unknown bank link")
+            access_token = vault.decrypt(row["token_encrypted"])
+        try:
+            token = client.create_link_token("burnrate-owner", access_token, settings.history_days)
+        except PlaidError as exc:
+            raise HTTPException(status_code=502, detail=f"Plaid: {exc.message}")
+        return {"link_token": token}
+
+    @app.get("/api/items", dependencies=auth)
+    def items():
         rows = conn.execute(
-            "SELECT id, institution, status, status_detail, last_synced_at FROM enrollments ORDER BY created_at"
+            "SELECT id, institution, status, status_detail, last_synced_at FROM items ORDER BY created_at"
         ).fetchall()
         return [dict(r) for r in rows]
 
-    @app.post("/api/enrollments", dependencies=auth)
-    async def add_enrollment(body: EnrollmentBody):
-        save_enrollment(conn, vault, body.enrollmentId, body.institution, body.accessToken)
+    @app.post("/api/items", dependencies=auth)
+    async def add_item(body: LinkBody):
         try:
-            count = await run_sync(body.enrollmentId)
-        except TellerError as exc:
+            access_token, item_id = client.exchange_public_token(body.public_token)
+        except PlaidError as exc:
+            raise HTTPException(status_code=502, detail=f"Plaid: {exc.message}")
+        save_item(conn, vault, item_id, body.institution, access_token)
+
+        async def follow_up_syncs():
+            # Right after linking, the bank is often still preparing history. Check back a few times.
+            for delay in (30, 120, 600):
+                await asyncio.sleep(delay)
+                try:
+                    await run_sync(item_id)
+                except Exception:
+                    log.exception("Follow-up sync failed")
+
+        t = asyncio.create_task(follow_up_syncs())
+        background.add(t)
+        t.add_done_callback(background.discard)
+        try:
+            count = await run_sync(item_id)
+        except PlaidError as exc:
             raise HTTPException(status_code=502, detail=f"Linked, but the first sync failed: {exc.message}")
         return {"ok": True, "transactions": count}
 
-    @app.delete("/api/enrollments/{enrollment_id}", dependencies=auth)
-    def remove_enrollment(enrollment_id: str):
-        # Deletes the stored token and all its data locally. Also revoke access in Capital One's settings.
-        conn.execute("DELETE FROM enrollments WHERE id = ?", (enrollment_id,))
+    @app.post("/api/items/{item_id}/reconnected", dependencies=auth)
+    async def item_reconnected(item_id: str):
+        conn.execute("UPDATE items SET status='ok', status_detail=NULL WHERE id = ?", (item_id,))
+        conn.commit()
+        try:
+            await run_sync(item_id)
+        except PlaidError as exc:
+            raise HTTPException(status_code=502, detail=f"Sync failed: {exc.message}")
+        return {"ok": True}
+
+    @app.delete("/api/items/{item_id}", dependencies=auth)
+    def remove_item(item_id: str):
+        row = conn.execute("SELECT token_encrypted FROM items WHERE id = ?", (item_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Unknown bank link")
+        try:  # revoke the token at Plaid so it can never be used again
+            client.remove_item(vault.decrypt(row["token_encrypted"]))
+        except PlaidError as exc:
+            log.warning("Plaid item/remove failed (%s); deleting locally anyway", exc.code)
+        conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
         conn.commit()
         return {"ok": True}
 

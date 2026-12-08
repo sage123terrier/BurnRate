@@ -1,72 +1,75 @@
 # BurnRate
 
-A small, private budgeting app. It links to your bank through [Teller](https://teller.io), pulls every charge, sorts each one into a category (Dining, Transportation, Groceries, …), lets you change any category, and charts your spending.
+A small, private budgeting app. It links to your bank through [Plaid](https://plaid.com), pulls every charge, sorts each one into a category (Dining, Transportation, Groceries, …), lets you change any category, and charts your spending.
 
 It runs on your own computer. Your phone uses it as a web app over a private [Tailscale](https://tailscale.com) connection, so your bank data never sits on a public server.
 
 ## Features
 
-* Link your bank with Teller Connect (you sign in on the bank's side; this app never sees your bank password)
-* Pulls the last 12 months of transactions on first link, then syncs every 6 hours plus a manual **Sync** button
-* Categorizes each transaction automatically, using Teller's category first and then keyword rules
+* Link your bank with Plaid Link. You sign in on the bank's side, so this app never sees your bank password.
+* Pulls up to 12 months of history, then syncs every 6 hours, plus a manual **Sync** button
+* Categorizes each transaction automatically, using Plaid's category first and then keyword rules
 * Lets you change any category with one tap, or apply it to every charge from that merchant ("Always for CHIPOTLE")
-* A donut chart by category, a stacked bar chart over time (7 days, 30 days, 90 days, 1 year), and tapping a category filters everything to it
-* Card payments and transfers are kept out of spending totals
+* A donut chart by category and a stacked bar chart over time (7 days, 30 days, 90 days, 1 year). Tapping a category filters everything to it.
+* Keeps card payments and transfers out of spending totals
+* Shows a **Reconnect** button when the bank asks you to sign in again
 * Installs on your phone's home screen (PWA)
 
 ## Setup
 
-You need Python 3.11 or newer.
+You need Python 3.11 or newer and a free Plaid account (sign up at dashboard.plaid.com and choose **Personal use**).
 
-**Windows shortcut:** double-click `start.bat`. On first run it creates the Python environment, installs everything, runs the setup questions, then opens the app in your browser. After that, double-clicking it just starts the app.
+**Windows:** double-click `start.bat`. On first run it creates the Python environment, installs everything, asks the setup questions, then opens the app in your browser. After that, double-clicking it just starts the app.
 
-**Mac/Linux, or doing it by hand:**
+**Mac/Linux, or by hand:**
 
 ```bash
-git clone https://github.com/sage123terrier/BurnRate.git
-cd BurnRate
 python3 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-python scripts/setup.py        # sets your app password and generates an encryption key
+python scripts/setup.py
+uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 1. Try it with Teller's fake bank (5 minutes)
+Setup asks for your Plaid **client_id** and **secret**, which are under Developers > Keys in the Plaid dashboard. The secret is hidden while you paste it and is saved only in `.env` on your computer.
 
-1. Sign up at [teller.io/signup](https://teller.io/signup) and copy your **Application ID** (`app_...`) into `.env`.
-2. Keep `TELLER_ENVIRONMENT=sandbox`.
-3. Run `uvicorn app.main:app --host 127.0.0.1 --port 8000` and open http://127.0.0.1:8000
-4. Click **Link bank**, choose any bank, and sign in with username `username`, password `password`.
+### 1. Try it with Plaid's test bank
+
+1. Use your **sandbox** secret and choose `sandbox` during setup.
+2. Open the app, click **Link bank**, pick any bank, and sign in with username `user_good`, password `pass_good`.
 
 ### 2. Connect your real Capital One account
 
-1. In the Teller dashboard, download your **certificate** and **private key** and save them as `secrets/certificate.pem` and `secrets/private_key.pem`. Then run `chmod 600 secrets/*.pem`.
-2. In `.env`, set `TELLER_ENVIRONMENT=development`. This is real data, free, with up to 100 bank links.
-3. Restart the server, click **Link bank**, and pick Capital One.
-4. **Check one thing after the first sync:** a normal purchase should show as a plain amount like `$14.25`, and your card payment should show green with a `+`. If they're backwards, tell Claude and it's a one-line fix in `app/sync.py` (`normalize_amount`).
+1. Run `python scripts/setup.py` again (in the BurnRate folder, with the environment activated). It keeps your password and data and only updates the Plaid keys. Enter your **production** secret and choose `production`.
+2. Restart, click **Link bank**, and pick Capital One. Capital One opens in a pop-up for you to approve.
+3. Right after linking, Capital One may still be preparing your history. BurnRate checks again after 30 seconds, 2 minutes and 10 minutes, or you can tap **Sync**.
+
+Sandbox and production use separate database files, so test data never mixes with your real data.
+
+**Plaid's free Trial plan** allows 10 bank links in total, and removing a link does **not** give the slot back. Avoid linking and unlinking for fun; use sandbox for that.
 
 ### 3. Use it on your phone
 
 1. Install [Tailscale](https://tailscale.com/download) on your computer and phone, and sign in to the same account on both.
-2. On the computer, run `tailscale serve --bg 8000`. It prints an address like `https://your-mac.tail1234.ts.net`. Only your own devices can reach it.
-3. Set `SECURE_COOKIES=true` in `.env` and restart the server.
+2. On the computer, run `tailscale serve --bg 8000`. It prints an address like `https://your-pc.tail1234.ts.net`. Only your own devices can reach it.
+3. Set `SECURE_COOKIES=true` in `.env` and restart BurnRate.
 4. Open that address on your phone, log in, then use **Share → Add to Home Screen**.
 
-The computer has to be on and running the server for the phone to work.
+The computer has to be on and running BurnRate for the phone to work.
 
 ## Security
 
-| Risk | What this app does |
+| Risk | What BurnRate does |
 |---|---|
-| Someone gets your database file | Teller tokens are encrypted with a key that lives only in `.env`. The DB file is set to owner-only permissions. Transactions themselves are not encrypted, so protect your computer (FileVault/BitLocker). |
-| Someone on your network or the internet | The server listens on `127.0.0.1` only. The phone reaches it through Tailscale, which is private to your devices and uses HTTPS. |
-| Someone guesses your app password | The password is hashed with scrypt. Logins lock for 15 minutes after 10 failures. |
-| A malicious website tries to act as you | Cookies are `HttpOnly` and `SameSite=Strict`, every change needs a custom header (CSRF guard), and a strict Content Security Policy is set. |
-| Leaked secrets on GitHub | `.env`, `secrets/`, `*.pem` and `data/` are all git-ignored. The repo is private. |
-| The app moving money | It only calls Teller's read endpoints (`GET /accounts`, `GET .../transactions`). There is no code that can pay or transfer. |
-| A token sent somewhere wrong | The Teller client only talks to `api.teller.io` and refuses redirects. |
-| Third-party scripts | Chart.js is bundled in the repo (v4.6.3). The only outside script is Teller Connect, loaded from Teller's own CDN as Teller requires. |
+| Someone gets the database file | Plaid access tokens are encrypted with a key that only lives in `.env`. Transactions themselves are not encrypted, so keep your computer protected (BitLocker/FileVault). |
+| Someone on your network or the internet | The server listens on `127.0.0.1` only. Your phone reaches it through Tailscale, which is private to your devices and uses HTTPS. |
+| Someone guesses your app password | Passwords are hashed with scrypt, and logins lock for 15 minutes after 10 failures. |
+| A malicious website acting as you | Cookies are `HttpOnly` and `SameSite=Strict`, changes require a custom header (CSRF guard), and a strict Content Security Policy is set. |
+| Secrets leaking to GitHub | `.env`, `secrets/` and `data/` are git-ignored |
+| The app moving money | It only requests Plaid's **Transactions** product, which is read-only |
+| A token sent somewhere wrong | The Plaid client only talks to `*.plaid.com` and refuses redirects |
+| Third-party scripts | Chart.js is bundled in the repo (v4.6.3). The only outside script is Plaid Link, loaded from Plaid's own CDN as Plaid requires. |
 
-To fully disconnect: tap **Remove** in the app, then also revoke "Teller" in Capital One's connected-apps settings.
+Removing a bank in the app also revokes its access at Plaid. You can also see and revoke connections at my.plaid.com.
 
 ## Development
 
@@ -74,19 +77,20 @@ To fully disconnect: tap **Remove** in the app, then also revoke "Teller" in Cap
 pytest -q
 ```
 
-Tests use a fake Teller API, so they never touch a real bank.
+Tests use a fake Plaid API, so they never touch a real bank.
 
 ## Layout
 
 ```
 app/
   main.py        web server and API
-  teller.py      read-only Teller client (mTLS)
+  plaid.py       read-only Plaid client
   sync.py        pulls accounts and transactions into SQLite
   categorize.py  category rules (edit KEYWORDS to tune)
   security.py    password hashing, sessions, token encryption
   db.py          SQLite schema
 static/          the web app (HTML/CSS/JS, Chart.js)
-scripts/setup.py one-time setup
-tests/           pytest suite with a fake Teller
+scripts/setup.py setup and updating Plaid keys
+start.bat        Windows one-click start
+tests/           pytest suite with a fake Plaid
 ```
