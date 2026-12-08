@@ -27,7 +27,9 @@ def ask_plaid() -> dict:
         if env in ("sandbox", "production"):
             break
         print("Type sandbox or production.")
-    secret = getpass.getpass(f"Plaid {env} secret (hidden as you type/paste): ").strip()
+    secret = input(f"Plaid {env} secret (paste it, then Enter): ").strip()
+    print(f"Got a secret {len(secret)} characters long (Plaid secrets are 30).")
+    print("Close this window when you're done so the secret doesn't stay on screen.")
     if not re.fullmatch(r"[0-9a-f]{20,40}", client_id) or not re.fullmatch(r"[0-9a-f]{20,40}", secret):
         print("Warning: those don't look like Plaid keys (expected long hex strings). Saving anyway.")
     return {"PLAID_CLIENT_ID": client_id, "PLAID_SECRET": secret, "PLAID_ENV": env}

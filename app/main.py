@@ -167,7 +167,8 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         try:
             token = client.create_link_token("burnrate-owner", access_token, settings.history_days)
         except PlaidError as exc:
-            raise HTTPException(status_code=502, detail=f"Plaid: {exc.message}")
+            log.warning("Plaid refused link token: %s / %s: %s", exc.error_type, exc.code, exc.message)
+            raise HTTPException(status_code=502, detail=f"Plaid: {exc.code}: {exc.message}")
         return {"link_token": token}
 
     @app.get("/api/items", dependencies=auth)

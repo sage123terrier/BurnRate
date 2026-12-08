@@ -48,7 +48,7 @@ function toast(message, actionLabel, onAction) {
   }
   t.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add("hidden"), actionLabel ? 7000 : 3000);
+  toastTimer = setTimeout(() => t.classList.add("hidden"), actionLabel ? 7000 : 6000);
 }
 
 // ---------- charts ----------
