@@ -283,3 +283,104 @@ def test_auto_key():
     assert auto_key("PAYMENT THANK YOU", "FOOD_AND_DRINK") == "transfer"
     assert auto_key("X", "FOOD_AND_DRINK", "FOOD_AND_DRINK_GROCERIES") == "groceries"
     assert auto_key("RANDOM LLC") == "other"
+
+
+# ---------------------------------------------------------------- v2: credit cards, undo, auto modes, summary
+def _seed_card(settings):
+    import sqlite3
+    from app.sync import ensure_card_category
+    db = sqlite3.connect(settings.db_path)
+    db.row_factory = sqlite3.Row
+    db.execute("INSERT INTO accounts (id, name, type, last_four, institution, balance) VALUES ('card1', 'Quicksilver', 'credit', '4417', 'Capital One', 30)")
+    ensure_card_category(db, "card1", "Quicksilver", "4417")
+    db.commit()
+    return db
+
+
+def _cats(p):
+    return {c["name"]: c for g in p["groups"] for c in g["categories"]}
+
+
+def test_credit_card_payment_logic(env):
+    client, _, settings = env
+    login(client)
+    db = _seed_card(settings)
+    ids = cat_ids(client)
+    M, N = "2026-01", "2026-02"
+    client.post("/api/transactions", headers=H, json={"date": M + "-03", "payee": "Paycheck", "amount": 1000, "category_id": ids["Ready to Assign"]})
+    client.post("/api/transactions", headers=H, json={"date": M + "-04", "payee": "Kroger", "amount": -40, "category_id": ids["Groceries"]})  # cash overspend
+    client.put(f"/api/plan/{M}/{ids['Dining Out']}", headers=H, json={"amount": 50})
+    db.execute("INSERT INTO transactions (id, account_id, date, description, merchant, amount, status, auto_key) VALUES "
+               "('c1','card1',?, 'CHIPOTLE','CHIPOTLE',-80,'posted','dining')", (M + "-05",))
+    db.execute("INSERT INTO transactions (id, account_id, date, description, merchant, amount, status, auto_key) VALUES "
+               "('p1','card1',?, 'PAYMENT THANK YOU','PAYMENT',50,'posted','transfer')", (N + "-02",))
+    db.commit()
+    p = client.get(f"/api/plan?month={M}").json()
+    c = _cats(p)
+    card = next(x for x in c.values() if x["kind"] == "ccpay")
+    assert c["Dining Out"]["available"] == -30 and c["Dining Out"]["status"] == "credit"   # overspent on credit
+    assert c["Groceries"]["status"] == "over"                                             # overspent with cash
+    assert card["activity"] == 50 and card["available"] == 50                             # covered spending moved to the card
+    assert p["ready_to_assign"] == 950
+    p2 = client.get(f"/api/plan?month={N}").json()
+    c2 = _cats(p2)
+    assert p2["ready_to_assign"] == 910            # only the cash overspending comes out of Ready to Assign
+    assert next(x for x in c2.values() if x["kind"] == "ccpay")["available"] == 0  # payment used the set-aside money
+    s = p2["summary"]
+    assert s["overspent_last"] == 40
+    assert round(s["left_over"] + s["income"] - s["assigned"] - s["assigned_future"] - s["overspent_last"], 2) == p2["ready_to_assign"]
+
+
+def test_undo_redo_and_moves(env):
+    client, *_ = env
+    login(client)
+    ids, M = cat_ids(client), "2026-01"
+    client.put(f"/api/plan/{M}/{ids['Groceries']}", headers=H, json={"amount": 100})
+    client.post(f"/api/plan/{M}/move", headers=H, json={"from_id": ids["Groceries"], "to_id": ids["Dining Out"], "amount": 30})
+    g = lambda: _cats(client.get(f"/api/plan?month={M}").json())
+    assert g()["Groceries"]["assigned"] == 70 and g()["Dining Out"]["assigned"] == 30
+    assert client.post("/api/undo", headers=H).json()["changed"]
+    assert g()["Groceries"]["assigned"] == 100 and g()["Dining Out"]["assigned"] == 0
+    client.post("/api/redo", headers=H)
+    assert g()["Dining Out"]["assigned"] == 30
+    moves = client.get("/api/moves").json()
+    assert moves[0]["label"] == "Moved money" and moves[1]["label"] == "Assigned"
+    client.post("/api/undo", headers=H); client.post("/api/undo", headers=H)
+    assert g()["Groceries"]["assigned"] == 0
+    assert not client.post("/api/undo", headers=H).json()["changed"]
+
+
+def test_auto_assign_modes_and_selection(env):
+    client, *_ = env
+    login(client)
+    ids, M, P = cat_ids(client), "2026-02", "2026-01"
+    client.put(f"/api/plan/{P}/{ids['Groceries']}", headers=H, json={"amount": 120})
+    client.put(f"/api/plan/{P}/{ids['Shopping']}", headers=H, json={"amount": 40})
+    client.patch(f"/api/categories/{ids['Health']}", headers=H, json={"target_type": "monthly", "target_amount": 25})
+    p = client.post(f"/api/plan/{M}/auto-assign", headers=H, json={"mode": "assigned_last", "ids": [ids["Groceries"]]}).json()
+    c = _cats(p)
+    assert c["Groceries"]["assigned"] == 120 and c["Shopping"]["assigned"] == 0      # only the selected category
+    p = client.post(f"/api/plan/{M}/auto-assign", headers=H, json={"mode": "underfunded"}).json()
+    assert _cats(p)["Health"]["assigned"] == 25
+    p = client.post(f"/api/plan/{M}/auto-assign", headers=H, json={"mode": "reset_assigned"}).json()
+    assert all(x["assigned"] == 0 for x in _cats(p).values())
+    assert client.post(f"/api/plan/{M}/auto-assign", headers=H, json={"mode": "nope"}).status_code == 400
+    # snoozing a target removes it from underfunded for that month
+    client.patch(f"/api/categories/{ids['Health']}", headers=H, json={"snoozed": M})
+    assert _cats(client.get(f"/api/plan?month={M}").json())["Health"]["needed"] == 0
+
+
+def test_notes_collapse_and_nickname(env):
+    client, _, settings = env
+    login(client)
+    ids = cat_ids(client)
+    client.put("/api/notes/2026-01", headers=H, json={"note": "ski trip month"})
+    client.patch(f"/api/categories/{ids['Groceries']}", headers=H, json={"note": "Kroger runs"})
+    p = client.get("/api/plan?month=2026-01").json()
+    assert p["note"] == "ski trip month" and _cats(p)["Groceries"]["note"] == "Kroger runs"
+    client.post("/api/groups/collapse", headers=H, json={"collapsed": True})
+    assert all(g["collapsed"] for g in client.get("/api/plan").json()["groups"])
+    _seed_card(settings)
+    client.patch("/api/accounts/card1", headers=H, json={"name": "Daily card"})
+    acc = next(a for a in client.get("/api/accounts").json() if a["id"] == "card1")
+    assert acc["name"] == "Daily card" and acc["balance"] == -30

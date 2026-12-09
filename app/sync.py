@@ -15,6 +15,16 @@ def normalize_amount(plaid_amount: float) -> float:
     return -float(plaid_amount)
 
 
+def ensure_card_category(conn: sqlite3.Connection, account_id: str, name: str, mask: str | None) -> None:
+    """Every credit card gets a payment category in the system "Credit Card Payments" group."""
+    if conn.execute("SELECT 1 FROM categories WHERE account_id = ?", (account_id,)).fetchone():
+        return
+    g = conn.execute("SELECT id FROM groups WHERE system = 1").fetchone()
+    gid = g["id"] if g else conn.execute("INSERT INTO groups (name, sort, system) VALUES ('Credit Card Payments', -1, 1)").lastrowid
+    label = f"{name} ··{mask}" if mask else name
+    conn.execute("INSERT INTO categories (group_id, name, kind, account_id) VALUES (?, ?, 'ccpay', ?)", (gid, label, account_id))
+
+
 def save_item(conn: sqlite3.Connection, vault: TokenVault, item_id: str, institution: str, access_token: str) -> None:
     conn.execute(
         """INSERT INTO items (id, institution, token_encrypted, status) VALUES (?, ?, ?, 'ok')
@@ -58,6 +68,8 @@ def sync_item(conn: sqlite3.Connection, vault: TokenVault, client: PlaidClient, 
                  acct.get("type"), acct.get("subtype"), acct.get("mask"), row["institution"],
                  (acct.get("balances") or {}).get("current")),
             )
+            if acct.get("type") == "credit":
+                ensure_card_category(conn, acct["account_id"], acct.get("name") or "Credit card", acct.get("mask"))
         added, modified, removed, cursor = client.sync_transactions(token, row["cursor"])
         for t in added + modified:
             _upsert_tx(conn, t)

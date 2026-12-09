@@ -31,7 +31,28 @@ CREATE TABLE IF NOT EXISTS assignments (
   month TEXT NOT NULL, category_id INTEGER NOT NULL REFERENCES categories(id), amount REAL NOT NULL,
   PRIMARY KEY (month, category_id));
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS month_notes (month TEXT PRIMARY KEY, note TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS moves (                  -- assignment history for undo/redo and "Recent moves"
+  id INTEGER PRIMARY KEY, batch INTEGER NOT NULL, at TEXT NOT NULL DEFAULT (datetime('now')), label TEXT NOT NULL,
+  month TEXT NOT NULL, category_id INTEGER NOT NULL, before REAL NOT NULL, after REAL NOT NULL,
+  undone INTEGER NOT NULL DEFAULT 0);
 """
+
+# Columns added after the first release; added in place so existing databases keep their data.
+MIGRATIONS = {
+    "categories": [("note", "TEXT"), ("snoozed", "TEXT"), ("account_id", "TEXT")],
+    "groups": [("collapsed", "INTEGER NOT NULL DEFAULT 0"), ("system", "INTEGER NOT NULL DEFAULT 0")],
+    "accounts": [("nickname", "TEXT")],
+}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    for table, cols in MIGRATIONS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    conn.commit()
 
 DEFAULTS = [  # group, [(name, key)]
     ("Bills", [("Bills & Utilities", "bills"), ("Subscriptions", "subscriptions")]),
@@ -63,6 +84,7 @@ def connect(db_path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     _seed(conn)
     try:
         Path(db_path).chmod(0o600)

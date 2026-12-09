@@ -33,58 +33,157 @@ def this_month() -> str:
 
 
 # ---------------------------------------------------------------- plan
-def plan(conn: sqlite3.Connection, month: str) -> dict:
-    cats = conn.execute("SELECT * FROM categories ORDER BY sort, id").fetchall()
-    kind = {c["id"]: c["kind"] for c in cats}
-    activity = defaultdict(float)  # (month, cat) -> sum
-    income = 0.0
-    first = month
-    for row in conn.execute(f"SELECT substr(t.date,1,7) m, {EFFECTIVE} c, SUM(t.amount) s FROM {TX_JOIN} GROUP BY m, c"):
-        k = kind.get(row["c"])
-        if k == "income":
-            income += row["s"] if row["m"] <= max(month, this_month()) else 0
-        elif k == "budget":
-            activity[(row["m"], row["c"])] += row["s"]
-        first = min(first, row["m"])
-    assigned = defaultdict(float)
-    total_assigned = 0.0
-    for row in conn.execute("SELECT month, category_id, amount FROM assignments"):
-        assigned[(row["month"], row["category_id"])] = row["amount"]
-        total_assigned += row["amount"]
-        first = min(first, row["month"])
+def _ledger(conn: sqlite3.Connection):
+    """Per month and category: cash/credit outflows and inflows, card payments, income."""
+    cash_out, cash_in = defaultdict(float), defaultdict(float)
+    card_out, card_in = defaultdict(float), defaultdict(float)   # (m, cid, card) -> amount
+    payments, income = defaultdict(float), defaultdict(float)    # (m, card) / m
+    months = set()
+    for r in conn.execute(
+            f"SELECT substr(t.date,1,7) m, {EFFECTIVE} c, cat.kind kind, a.type atype, t.account_id acc, "
+            "SUM(CASE WHEN t.amount < 0 THEN t.amount ELSE 0 END) o, SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END) i "
+            f"FROM {TX_JOIN} JOIN accounts a ON a.id = t.account_id LEFT JOIN categories cat ON cat.id = {EFFECTIVE} "
+            "GROUP BY m, c, kind, atype, acc"):
+        m, c, credit = r["m"], r["c"], r["atype"] == "credit"
+        months.add(m)
+        if r["kind"] == "income":
+            income[m] += r["o"] + r["i"]
+        elif r["kind"] == "transfer":
+            if credit:
+                payments[(m, r["acc"])] += r["i"]
+        elif r["kind"] == "budget":
+            if credit:
+                card_out[(m, c, r["acc"])] += r["o"]
+                card_in[(m, c, r["acc"])] += r["i"]
+            else:
+                cash_out[(m, c)] += r["o"]
+                cash_in[(m, c)] += r["i"]
+    return cash_out, cash_in, card_out, card_in, payments, income, months
 
+
+def compute(conn: sqlite3.Connection, through: str) -> dict:
+    """Walk every month up to `through`, YNAB-style. Returns per-month, per-category numbers."""
+    cats = conn.execute("SELECT * FROM categories ORDER BY sort, id").fetchall()
     budget_ids = [c["id"] for c in cats if c["kind"] == "budget"]
+    card_cat = {c["account_id"]: c["id"] for c in cats if c["kind"] == "ccpay"}
+    cash_out, cash_in, card_out, card_in, payments, income, months = _ledger(conn)
+    assigned = defaultdict(float)
+    for r in conn.execute("SELECT month, category_id, amount FROM assignments"):
+        assigned[(r["month"], r["category_id"])] = r["amount"]
+        months.add(r["month"])
+    cards_by_cat = defaultdict(set)
+    for (m, c, acc) in list(card_out) + list(card_in):
+        cards_by_cat[c].add(acc)
+    first = min(months | {through})
+    out = {"cells": {}, "cash_over": defaultdict(float), "income": income, "assigned": assigned}
     carry = defaultdict(float)
-    overspent_before = 0.0
     m = first
-    while m <= month:
+    while m <= through:
+        cc_act = defaultdict(float)
         for cid in budget_ids:
-            avail = carry[cid] + assigned[(m, cid)] + activity[(m, cid)]
-            if m == month:
-                carry[("start", cid)] = carry[cid]
-                carry[("avail", cid)] = avail
-            elif avail < 0:
-                overspent_before += avail
+            a = assigned[(m, cid)]
+            cards = cards_by_cat.get(cid, ())
+            c_out = {acc: -card_out[(m, cid, acc)] for acc in cards}
+            c_in = {acc: card_in[(m, cid, acc)] for acc in cards}
+            credit_spend, credit_ref = sum(c_out.values()), sum(c_in.values())
+            after_cash = carry[cid] + a + cash_in[(m, cid)] + cash_out[(m, cid)] + credit_ref
+            covered = min(max(after_cash, 0.0), credit_spend)
+            for acc in cards:  # covered credit spending moves to the card's payment category
+                if credit_spend:
+                    cc_act[acc] += covered * c_out[acc] / credit_spend
+                cc_act[acc] -= c_in[acc]
+            avail = after_cash - credit_spend
+            cash_over = max(0.0, -after_cash)
+            if cash_over:
+                out["cash_over"][m] += cash_over
+            out["cells"][(m, cid)] = {"assigned": a, "activity": cash_in[(m, cid)] + cash_out[(m, cid)] + credit_ref - credit_spend,
+                                      "available": avail, "start": carry[cid], "cash_over": cash_over,
+                                      "credit_over": max(0.0, credit_spend - covered) if avail < 0 else 0.0}
+            carry[cid] = max(avail, 0.0)
+        for acc, cid in card_cat.items():
+            a = assigned[(m, cid)]
+            act = cc_act[acc] - payments[(m, acc)]
+            avail = carry[cid] + a + act
+            if avail < 0:
+                out["cash_over"][m] += -avail
+            out["cells"][(m, cid)] = {"assigned": a, "activity": act, "available": avail, "start": carry[cid],
+                                      "cash_over": max(0.0, -avail), "credit_over": 0.0}
             carry[cid] = max(avail, 0.0)
         m = add_months(m, 1)
+    return out
+
+
+def plan(conn: sqlite3.Connection, month: str) -> dict:
+    cats = conn.execute("SELECT * FROM categories ORDER BY sort, id").fetchall()
+    data = compute(conn, month)
+    cells, assigned = data["cells"], data["assigned"]
+    now = max(month, this_month())
+    income_total = sum(v for m, v in data["income"].items() if m <= now)
+    assigned_total = sum(assigned.values())
+    over_before = sum(v for m, v in data["cash_over"].items() if m < month)
+    rta = income_total - assigned_total - over_before
+    prev = add_months(month, -1)
+    last3 = [add_months(month, -i) for i in (1, 2, 3)]
+
+    def spent(m, cid):
+        cell = cells.get((m, cid))
+        return max(0.0, -cell["activity"]) if cell else 0.0
 
     groups_out = []
+    auto_totals = defaultdict(float)
     for g in conn.execute("SELECT * FROM groups ORDER BY sort, id").fetchall():
         rows = []
         for c in (c for c in cats if c["group_id"] == g["id"]):
             cid = c["id"]
-            a, act, avail, start = assigned[(month, cid)], activity[(month, cid)], carry[("avail", cid)], carry[("start", cid)]
-            need, progress = _target(c, month, a, avail, start)
-            status = "over" if avail < -0.004 else ("under" if need > 0.004 else ("funded" if avail > 0.004 or c["target_type"] else "zero"))
-            rows.append({"id": cid, "name": c["name"], "hidden": bool(c["hidden"]), "assigned": r2(a), "activity": r2(act),
-                         "available": r2(avail), "needed": r2(need), "progress": progress, "status": status,
-                         "target": {"type": c["target_type"], "amount": c["target_amount"], "date": c["target_date"]} if c["target_type"] else None})
-        groups_out.append({"id": g["id"], "name": g["name"], "hidden": bool(g["hidden"]), "categories": rows,
+            cell = cells.get((month, cid), {"assigned": 0.0, "activity": 0.0, "available": 0.0, "start": 0.0, "cash_over": 0.0, "credit_over": 0.0})
+            snoozed = c["snoozed"] == month
+            need, progress = _target(c, month, cell["assigned"], cell["available"], cell["start"])
+            if snoozed:
+                need = 0.0
+            av = cell["available"]
+            if av < -0.004:
+                status = "over" if cell["cash_over"] > 0.004 else "credit"
+            elif need > 0.004:
+                status = "under"
+            elif av > 0.004 or c["target_type"]:
+                status = "funded"
+            else:
+                status = "zero"
+            amt = c["target_amount"] or 0
+            overfunded = bool(c["target_type"]) and amt > 0 and (cell["assigned"] if c["target_type"] == "monthly" else av) > amt + 0.004
+            auto = {"underfunded": cell["assigned"] + need, "assigned_last": assigned[(prev, cid)], "spent_last": spent(prev, cid),
+                    "avg_assigned": sum(assigned[(m, cid)] for m in last3) / 3, "avg_spent": sum(spent(m, cid) for m in last3) / 3,
+                    "reset_available": cell["assigned"] - max(av, 0.0), "reset_assigned": 0.0}
+            if c["kind"] == "budget" and not c["hidden"]:
+                auto_totals["underfunded"] += need
+                for k in ("assigned_last", "spent_last", "avg_assigned", "avg_spent"):
+                    auto_totals[k] += auto[k]
+                auto_totals["reset_available"] += max(av, 0.0)
+                auto_totals["reset_assigned"] += cell["assigned"]
+            rows.append({"id": cid, "name": c["name"], "kind": c["kind"], "hidden": bool(c["hidden"]),
+                         "assigned": r2(cell["assigned"]), "activity": r2(cell["activity"]), "available": r2(av),
+                         "needed": r2(need), "progress": progress, "status": status, "overfunded": overfunded,
+                         "snoozed": snoozed, "note": c["note"] or "", "account_id": c["account_id"],
+                         "target": {"type": c["target_type"], "amount": c["target_amount"], "date": c["target_date"]} if c["target_type"] else None,
+                         "auto": {k: r2(v) for k, v in auto.items()}})
+        if not rows and g["system"]:
+            continue
+        groups_out.append({"id": g["id"], "name": g["name"], "hidden": bool(g["hidden"]), "collapsed": bool(g["collapsed"]),
+                           "system": bool(g["system"]), "categories": rows,
                            "assigned": r2(sum(x["assigned"] for x in rows)), "activity": r2(sum(x["activity"] for x in rows)),
                            "available": r2(sum(x["available"] for x in rows))})
+    income_this = data["income"].get(month, 0.0)
+    assigned_this = sum(v for (m, _), v in assigned.items() if m == month)
+    assigned_future = sum(v for (m, _), v in assigned.items() if m > month)
+    over_last = data["cash_over"].get(prev, 0.0)
+    note = conn.execute("SELECT note FROM month_notes WHERE month = ?", (month,)).fetchone()
     uncategorized = conn.execute(f"SELECT COUNT(*) FROM {TX_JOIN} WHERE {EFFECTIVE} IS NULL").fetchone()[0]
-    return {"month": month, "ready_to_assign": r2(income - total_assigned + overspent_before),
-            "groups": groups_out, "uncategorized": uncategorized}
+    return {"month": month, "ready_to_assign": r2(rta), "groups": groups_out, "uncategorized": uncategorized,
+            "summary": {"left_over": r2(rta - income_this + assigned_this + assigned_future + over_last), "income": r2(income_this),
+                        "assigned": r2(assigned_this), "assigned_future": r2(assigned_future), "overspent_last": r2(over_last)},
+            "auto_totals": {k: r2(v) for k, v in auto_totals.items()}, "note": note["note"] if note else "",
+            "can_undo": bool(conn.execute("SELECT 1 FROM moves WHERE undone = 0 LIMIT 1").fetchone()),
+            "can_redo": bool(conn.execute("SELECT 1 FROM moves WHERE undone = 1 LIMIT 1").fetchone())}
 
 
 def _target(c, month: str, assigned: float, available: float, start: float) -> tuple[float, float]:
@@ -99,34 +198,91 @@ def _target(c, month: str, assigned: float, available: float, start: float) -> t
     return max(0.0, amt - (start + assigned)), min(1.0, max(0.0, available / amt))
 
 
-def set_assigned(conn: sqlite3.Connection, month: str, cid: int, amount: float) -> None:
-    conn.execute("INSERT INTO assignments VALUES (?, ?, ?) ON CONFLICT(month, category_id) DO UPDATE SET amount = excluded.amount",
-                 (month, cid, r2(amount)))
-
-
+# ---------------------------------------------------------------- assigning, with undo history
 def get_assigned(conn: sqlite3.Connection, month: str, cid: int) -> float:
     row = conn.execute("SELECT amount FROM assignments WHERE month = ? AND category_id = ?", (month, cid)).fetchone()
     return row["amount"] if row else 0.0
 
 
+def _write(conn, month, cid, amount):
+    conn.execute("INSERT INTO assignments VALUES (?, ?, ?) ON CONFLICT(month, category_id) DO UPDATE SET amount = excluded.amount",
+                 (month, cid, r2(amount)))
+
+
+def apply_changes(conn: sqlite3.Connection, label: str, changes: list[tuple[str, int, float]]) -> int:
+    """Set several assigned amounts as one undoable step. changes: (month, category_id, new_amount)."""
+    real = [(m, c, r2(v), get_assigned(conn, m, c)) for m, c, v in changes]
+    real = [x for x in real if abs(x[2] - x[3]) > 0.004]
+    if not real:
+        return 0
+    conn.execute("DELETE FROM moves WHERE undone = 1")  # a new action clears the redo stack
+    batch = conn.execute("SELECT COALESCE(MAX(batch), 0) + 1 FROM moves").fetchone()[0]
+    for m, c, new, old in real:
+        _write(conn, m, c, new)
+        conn.execute("INSERT INTO moves (batch, label, month, category_id, before, after) VALUES (?, ?, ?, ?, ?, ?)",
+                     (batch, label, m, c, old, new))
+    conn.execute("DELETE FROM moves WHERE batch <= ?", (batch - 200,))  # keep the last 200 steps
+    conn.commit()
+    return len(real)
+
+
+def set_assigned(conn: sqlite3.Connection, month: str, cid: int, amount: float, label: str = "Assigned") -> None:
+    apply_changes(conn, label, [(month, cid, amount)])
+
+
 def move(conn: sqlite3.Connection, month: str, from_id: int | None, to_id: int | None, amount: float) -> None:
     """Move money between categories; None means Ready to Assign."""
+    changes = []
     if from_id:
-        set_assigned(conn, month, from_id, get_assigned(conn, month, from_id) - amount)
+        changes.append((month, from_id, get_assigned(conn, month, from_id) - amount))
     if to_id:
-        set_assigned(conn, month, to_id, get_assigned(conn, month, to_id) + amount)
-    conn.commit()
+        changes.append((month, to_id, get_assigned(conn, month, to_id) + amount))
+    apply_changes(conn, "Moved money", changes)
 
 
-def auto_assign(conn: sqlite3.Connection, month: str) -> int:
-    n = 0
+AUTO_LABELS = {"underfunded": "Auto-assign: underfunded", "assigned_last": "Auto-assign: assigned last month",
+               "spent_last": "Auto-assign: spent last month", "avg_assigned": "Auto-assign: average assigned",
+               "avg_spent": "Auto-assign: average spent", "reset_available": "Reset available amounts",
+               "reset_assigned": "Reset assigned amounts"}
+
+
+def auto_assign(conn: sqlite3.Connection, month: str, mode: str = "underfunded", ids: list[int] | None = None) -> int:
+    if mode not in AUTO_LABELS:
+        raise ValueError("Unknown auto-assign option")
+    changes = []
     for g in plan(conn, month)["groups"]:
         for c in g["categories"]:
-            if c["needed"] > 0 and not c["hidden"]:
-                set_assigned(conn, month, c["id"], c["assigned"] + c["needed"])
-                n += 1
+            if c["kind"] != "budget" or c["hidden"] or (ids and c["id"] not in ids):
+                continue
+            changes.append((month, c["id"], c["auto"][mode]))
+    return apply_changes(conn, AUTO_LABELS[mode], changes)
+
+
+def _step(conn, undo: bool) -> bool:
+    if undo:
+        row = conn.execute("SELECT MAX(batch) b FROM moves WHERE undone = 0").fetchone()
+    else:
+        row = conn.execute("SELECT MIN(batch) b FROM moves WHERE undone = 1").fetchone()
+    if row["b"] is None:
+        return False
+    rows = conn.execute("SELECT * FROM moves WHERE batch = ? ORDER BY id" + (" DESC" if undo else ""), (row["b"],)).fetchall()
+    for r in rows:
+        _write(conn, r["month"], r["category_id"], r["before"] if undo else r["after"])
+    conn.execute("UPDATE moves SET undone = ? WHERE batch = ?", (1 if undo else 0, row["b"]))
     conn.commit()
-    return n
+    return True
+
+
+def undo(conn): return _step(conn, True)
+def redo(conn): return _step(conn, False)
+
+
+def recent_moves(conn: sqlite3.Connection, limit: int = 20) -> list[dict]:
+    rows = conn.execute(
+        "SELECT batch, MIN(at) at, label, MIN(month) month, COUNT(*) n, SUM(after - before) delta, MAX(undone) undone, "
+        "GROUP_CONCAT(c.name, ', ') names FROM moves LEFT JOIN categories c ON c.id = moves.category_id "
+        "GROUP BY batch ORDER BY batch DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) | {"delta": r2(r["delta"])} for r in rows]
 
 
 def delete_category(conn: sqlite3.Connection, cid: int, move_to: int) -> None:
@@ -135,8 +291,9 @@ def delete_category(conn: sqlite3.Connection, cid: int, move_to: int) -> None:
     conn.execute("UPDATE merchant_rules SET category_id = ? WHERE category_id = ?", (move_to, cid))
     conn.execute("UPDATE category_keys SET category_id = ? WHERE category_id = ?", (move_to, cid))
     for row in conn.execute("SELECT month, amount FROM assignments WHERE category_id = ?", (cid,)).fetchall():
-        set_assigned(conn, row["month"], move_to, get_assigned(conn, row["month"], move_to) + row["amount"])
+        _write(conn, row["month"], move_to, get_assigned(conn, row["month"], move_to) + row["amount"])
     conn.execute("DELETE FROM assignments WHERE category_id = ?", (cid,))
+    conn.execute("DELETE FROM moves WHERE category_id = ?", (cid,))
     conn.execute("DELETE FROM categories WHERE id = ?", (cid,))
     conn.commit()
 

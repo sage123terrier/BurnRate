@@ -73,6 +73,7 @@ class NameBody(BaseModel):
 class GroupBody(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=60)
     hidden: bool | None = None
+    collapsed: bool | None = None
     sort: int | None = None
 
 
@@ -89,6 +90,21 @@ class CategoryEditBody(BaseModel):
     target_type: str | None = None
     target_amount: float | None = Field(default=None, ge=0, le=1e9)
     target_date: str | None = Field(default=None, max_length=10)
+    note: str | None = Field(default=None, max_length=2000)
+    snoozed: str | None = Field(default=None, max_length=7)
+
+
+class AutoBody(BaseModel):
+    mode: str = "underfunded"
+    ids: list[int] | None = None
+
+
+class NoteBody(BaseModel):
+    note: str = Field(default="", max_length=2000)
+
+
+class CollapseBody(BaseModel):
+    collapsed: bool
 
 
 class TxEditBody(BaseModel):
@@ -316,9 +332,44 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         return budget.plan(conn, month_param(month))
 
     @app.post("/api/plan/{month}/auto-assign", dependencies=auth)
-    def auto_assign(month: str):
-        budget.auto_assign(conn, month_param(month))
+    def auto_assign(month: str, body: AutoBody | None = None):
+        body = body or AutoBody()
+        try:
+            budget.auto_assign(conn, month_param(month), body.mode, body.ids or None)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
         return budget.plan(conn, month_param(month))
+
+    @app.post("/api/undo", dependencies=auth)
+    def undo():
+        return {"changed": budget.undo(conn)}
+
+    @app.post("/api/redo", dependencies=auth)
+    def redo():
+        return {"changed": budget.redo(conn)}
+
+    @app.get("/api/moves", dependencies=auth)
+    def moves():
+        return budget.recent_moves(conn)
+
+    @app.put("/api/notes/{month}", dependencies=auth)
+    def month_note(month: str, body: NoteBody):
+        conn.execute("INSERT INTO month_notes VALUES (?, ?) ON CONFLICT(month) DO UPDATE SET note = excluded.note",
+                     (month_param(month), body.note))
+        conn.commit()
+        return {"ok": True}
+
+    @app.post("/api/groups/collapse", dependencies=auth)
+    def collapse_all(body: CollapseBody):
+        conn.execute("UPDATE groups SET collapsed = ?", (int(body.collapsed),))
+        conn.commit()
+        return {"ok": True}
+
+    @app.patch("/api/accounts/{account_id}", dependencies=auth)
+    def rename_account(account_id: str, body: NameBody):
+        conn.execute("UPDATE accounts SET nickname = ? WHERE id = ?", (body.name, account_id))
+        conn.commit()
+        return {"ok": True}
 
     # ---------- categories ----------
     @app.get("/api/categories", dependencies=auth)
@@ -336,7 +387,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
 
     @app.patch("/api/groups/{gid}", dependencies=auth)
     def edit_group(gid: int, body: GroupBody):
-        for field in ("name", "hidden", "sort"):
+        for field in ("name", "hidden", "sort", "collapsed"):
             value = getattr(body, field)
             if value is not None:
                 conn.execute(f"UPDATE groups SET {field} = ? WHERE id = ?", (value, gid))
@@ -383,7 +434,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
                           limit: int = 400):
         sql = (f"SELECT t.id, t.date, t.description, t.merchant, t.amount, t.status, t.memo, t.manual, "
                f"{budget.EFFECTIVE} AS category_id, c.name AS category, c.kind, t.category_id IS NOT NULL AS edited, "
-               f"a.name AS account, a.last_four FROM {budget.TX_JOIN} JOIN accounts a ON a.id = t.account_id "
+               f"COALESCE(a.nickname, a.name) AS account, a.last_four, a.type AS account_type FROM {budget.TX_JOIN} JOIN accounts a ON a.id = t.account_id "
                f"LEFT JOIN categories c ON c.id = {budget.EFFECTIVE} WHERE 1=1")
         params: list = []
         if month:
@@ -415,7 +466,8 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         if body.memo is not None:
             conn.execute("UPDATE transactions SET memo = ? WHERE id = ?", (body.memo[:200], tx_id))
         if body.category_id is not None:
-            if not conn.execute("SELECT 1 FROM categories WHERE id = ?", (body.category_id,)).fetchone():
+            cat = conn.execute("SELECT kind FROM categories WHERE id = ?", (body.category_id,)).fetchone()
+            if not cat or cat["kind"] == "ccpay":
                 raise HTTPException(400, "Unknown category")
             if body.apply_to_merchant:
                 conn.execute("INSERT INTO merchant_rules VALUES (?, ?) ON CONFLICT(merchant) DO UPDATE SET category_id = excluded.category_id",
@@ -449,7 +501,10 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     @app.get("/api/accounts", dependencies=auth)
     def accounts():
         return [dict(r) for r in conn.execute(
-            "SELECT id, name, type, last_four, institution, balance, item_id FROM accounts ORDER BY item_id IS NULL, institution, name")]
+            "SELECT a.id, COALESCE(a.nickname, a.name) AS name, a.type, a.last_four, a.institution, a.item_id, "
+            "CASE WHEN a.balance IS NULL THEN (SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE account_id = a.id) "
+            "WHEN a.type IN ('credit', 'loan') THEN -a.balance ELSE a.balance END AS balance "
+            "FROM accounts a ORDER BY a.type = 'credit', a.item_id IS NULL, a.institution, a.name")]
 
     @app.get("/api/settings", dependencies=auth)
     def get_settings():
@@ -457,7 +512,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
 
     @app.put("/api/settings", dependencies=auth)
     def put_settings(body: dict):
-        for key in ("accent", "positive", "glow"):
+        for key in ("accent", "positive", "glow", "bars"):
             if key in body:
                 conn.execute("INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                              (key, json.dumps(body[key])))
