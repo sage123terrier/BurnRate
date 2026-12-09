@@ -46,7 +46,7 @@ def load_settings() -> Settings:
         plaid_env=env,
         encryption_key=os.environ.get("ENCRYPTION_KEY", ""),
         password_hash=os.environ.get("APP_PASSWORD_HASH", ""),
-        db_path=os.environ.get("DB_PATH", str(ROOT / "data" / f"burnrate-{env}.db")),
+        db_path=os.environ.get("DB_PATH", str(ROOT / "data" / f"burnrate2-{env}.db")),
         sync_interval_hours=float(os.environ.get("SYNC_INTERVAL_HOURS", "6")),
         secure_cookies=os.environ.get("SECURE_COOKIES", "false").lower() == "true",
         history_days=int(os.environ.get("HISTORY_DAYS", "365")),

@@ -3,7 +3,7 @@ import logging
 import sqlite3
 from datetime import datetime, timezone
 
-from .categorize import auto_category, clean_merchant
+from .categorize import auto_key, clean_merchant
 from .plaid import PlaidClient, PlaidError
 from .security import TokenVault
 
@@ -30,15 +30,15 @@ def _upsert_tx(conn: sqlite3.Connection, t: dict) -> None:
     description = t.get("original_description") or t.get("name") or t.get("merchant_name") or ""
     conn.execute(
         """INSERT INTO transactions (id, account_id, date, description, merchant, amount, status,
-                                     bank_category, auto_category)
+                                     bank_category, auto_key)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET date=excluded.date, description=excluded.description,
                merchant=excluded.merchant, amount=excluded.amount, status=excluded.status,
-               bank_category=excluded.bank_category, auto_category=excluded.auto_category""",
+               bank_category=excluded.bank_category, auto_key=excluded.auto_key""",
         (t["transaction_id"], t["account_id"], t["date"], description,
          clean_merchant(description, t.get("merchant_name")), normalize_amount(t["amount"]),
          "pending" if t.get("pending") else "posted", pfc.get("detailed") or pfc.get("primary"),
-         auto_category(description, pfc.get("primary"), pfc.get("detailed"))),
+         auto_key(description, pfc.get("primary"), pfc.get("detailed"))),
     )
 
 
@@ -50,12 +50,13 @@ def sync_item(conn: sqlite3.Connection, vault: TokenVault, client: PlaidClient, 
     try:
         for acct in client.accounts(token):
             conn.execute(
-                """INSERT INTO accounts (id, item_id, name, type, subtype, last_four, institution)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO accounts (id, item_id, name, type, subtype, last_four, institution, balance)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET name=excluded.name, type=excluded.type,
-                       subtype=excluded.subtype, last_four=excluded.last_four""",
+                       subtype=excluded.subtype, last_four=excluded.last_four, balance=excluded.balance""",
                 (acct["account_id"], item_id, acct.get("name") or acct.get("official_name") or "Account",
-                 acct.get("type"), acct.get("subtype"), acct.get("mask"), row["institution"]),
+                 acct.get("type"), acct.get("subtype"), acct.get("mask"), row["institution"],
+                 (acct.get("balances") or {}).get("current")),
             )
         added, modified, removed, cursor = client.sync_transactions(token, row["cursor"])
         for t in added + modified:

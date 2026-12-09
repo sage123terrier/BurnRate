@@ -6,7 +6,8 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
-from app.categorize import auto_category, clean_merchant
+from app import budget
+from app.categorize import auto_key, clean_merchant
 from app.config import Settings
 from app.main import create_app
 from app.plaid import PlaidClient
@@ -55,7 +56,7 @@ def test_password_hashing():
 
 def test_api_requires_login(env):
     client, *_ = env
-    for path in ["/api/transactions", "/api/spending", "/api/items", "/api/config"]:
+    for path in ["/api/transactions", "/api/plan", "/api/reports", "/api/items", "/api/config"]:
         assert client.get(path).status_code == 401
     assert client.post("/api/link-token", headers=H).status_code == 401
     assert client.get("/", follow_redirects=False).status_code == 303
@@ -100,20 +101,21 @@ def test_link_token(env):
     assert body["products"] == ["transactions"] and body["transactions"]["days_requested"] == 365
 
 
+def cat_ids(client):
+    return {c["name"]: c["id"] for c in client.get("/api/categories").json()["categories"]}
+
+
 def test_link_and_categorize(env):
     client, state, _ = env
     login(client)
     assert link(client)["transactions"] == 9
-    t = txs(client)
-    assert t["txn_1"]["category"] == "Dining" and t["txn_1"]["amount"] == -14.25  # purchase = money out
-    assert t["txn_1"]["merchant"] == "CHIPOTLE"
-    assert t["txn_2"]["category"] == "Transportation"
+    t, ids = txs(client), cat_ids(client)
+    assert t["txn_1"]["category_id"] == ids["Dining Out"] and t["txn_1"]["amount"] == -14.25
+    assert t["txn_2"]["category"] == "Gas & Transit" and t["txn_4"]["category"] == "Gas & Transit"
     assert t["txn_3"]["category"] == "Groceries"
-    assert t["txn_4"]["category"] == "Transportation"
-    assert t["txn_5"]["category"] == "Dining"            # vague Plaid category, keyword fallback
-    assert t["txn_6"]["category"] == "Transfers & Payments" and t["txn_6"]["amount"] == 300.0
-    assert t["txn_7"]["category"] == "Shopping"
-    assert t["txn_8"]["category"] == "Subscriptions"
+    assert t["txn_5"]["category"] == "Dining Out"          # vague Plaid category, keyword fallback
+    assert t["txn_6"]["category"] == "Transfers" and t["txn_6"]["amount"] == 300.0
+    assert t["txn_7"]["category"] == "Shopping" and t["txn_8"]["category"] == "Subscriptions"
     assert t["txn_9"]["status"] == "pending"
     assert all(r.url.host == "sandbox.plaid.com" for r, _ in state["requests"])
 
@@ -162,33 +164,107 @@ def test_remove_item_revokes_and_deletes(env):
     assert client.get("/api/transactions").json() == [] and client.get("/api/items").json() == []
 
 
-# ---------- categories & charts ----------
-def test_change_category_one_and_merchant_rule(env):
+# ---------- categories, plan, reports ----------
+def month():
+    from datetime import date
+    return date.today().isoformat()[:7]
+
+
+def test_rename_and_recategorize(env):
     client, *_ = env
     login(client)
     link(client)
-    assert client.patch("/api/transactions/txn_7", headers=H, json={"category": "Education"}).status_code == 200
+    ids = cat_ids(client)
+    client.patch(f"/api/categories/{ids['Dining Out']}", headers=H, json={"name": "Food Out"})
+    assert txs(client)["txn_1"]["category"] == "Food Out"
+    client.patch("/api/transactions/txn_7", headers=H, json={"category_id": ids["Education"]})
     assert txs(client)["txn_7"]["category"] == "Education" and txs(client)["txn_7"]["edited"]
-    client.patch("/api/transactions/txn_3", headers=H, json={"category": "Shopping", "apply_to_merchant": True})
+    client.patch("/api/transactions/txn_3", headers=H, json={"category_id": ids["Shopping"], "apply_to_merchant": True})
     client.post("/api/sync", headers=H)
     assert txs(client)["txn_3"]["category"] == "Shopping"
-    assert client.patch("/api/transactions/txn_3", headers=H, json={"category": "Bogus"}).status_code == 400
+    assert client.patch("/api/transactions/txn_3", headers=H, json={"category_id": 9999}).status_code == 400
 
 
-def test_spending_excludes_payments(env):
+def test_delete_category_merges_everything(env):
     client, *_ = env
     login(client)
     link(client)
-    data = client.get("/api/spending?days=30").json()
-    cats = {c["category"]: c["total"] for c in data["by_category"]}
-    assert "Transfers & Payments" not in cats
-    assert cats["Dining"] == pytest.approx(14.25 + 9.80 + 6.45)
-    assert data["total"] == pytest.approx(sum(cats.values()))
-    assert len(data["labels"]) == 30
-    for s in data["series"]:
-        assert sum(s["values"]) == pytest.approx(cats[s["category"]])
-    assert client.get("/api/spending?days=90").status_code == 200
-    assert client.get("/api/spending?days=365").json()["total"] == pytest.approx(data["total"])
+    ids, m = cat_ids(client), month()
+    client.put(f"/api/plan/{m}/{ids['Dining Out']}", headers=H, json={"amount": 50})
+    client.put(f"/api/plan/{m}/{ids['Groceries']}", headers=H, json={"amount": 100})
+    assert client.delete(f"/api/categories/{ids['Dining Out']}?move_to={ids['Groceries']}", headers=H).status_code == 200
+    assert txs(client)["txn_1"]["category"] == "Groceries"
+    groc = next(c for g in client.get("/api/plan").json()["groups"] for c in g["categories"] if c["name"] == "Groceries")
+    assert groc["assigned"] == 150
+    client.post("/api/sync", headers=H)  # future dining charges land in Groceries via the moved auto key
+    assert txs(client)["txn_5"]["category"] == "Groceries"
+
+
+def test_plan_math_rta_rollover_and_targets(env):
+    client, *_ = env
+    login(client)
+    m = month()
+    prev = budget.add_months(m, -1)
+    ids = cat_ids(client)
+    rta = ids["Ready to Assign"]
+    from datetime import date
+    first_prev = prev + "-15"
+    # $1000 income last month, assign 200 groceries + 50 dining, overspend dining by 30
+    client.post("/api/transactions", headers=H, json={"date": first_prev, "payee": "Paycheck", "amount": 1000, "category_id": rta})
+    client.post("/api/transactions", headers=H, json={"date": first_prev, "payee": "Kroger", "amount": -120, "category_id": ids["Groceries"]})
+    client.post("/api/transactions", headers=H, json={"date": first_prev, "payee": "Chipotle", "amount": -80, "category_id": ids["Dining Out"]})
+    client.put(f"/api/plan/{prev}/{ids['Groceries']}", headers=H, json={"amount": 200})
+    client.put(f"/api/plan/{prev}/{ids['Dining Out']}", headers=H, json={"amount": 50})
+    p_prev = client.get(f"/api/plan?month={prev}").json()
+    assert p_prev["ready_to_assign"] == 750
+    cats = {c["name"]: c for g in p_prev["groups"] for c in g["categories"]}
+    assert cats["Dining Out"]["available"] == -30 and cats["Dining Out"]["status"] == "over"
+    p = client.get(f"/api/plan?month={m}").json()
+    cats = {c["name"]: c for g in p["groups"] for c in g["categories"]}
+    assert cats["Groceries"]["available"] == 80          # rollover
+    assert cats["Dining Out"]["available"] == 0          # overspending does not roll
+    assert p["ready_to_assign"] == 720                   # ...it comes out of Ready to Assign
+    # targets + auto-assign + move money
+    client.patch(f"/api/categories/{ids['Groceries']}", headers=H, json={"target_type": "monthly", "target_amount": 150})
+    client.patch(f"/api/categories/{ids['Travel']}", headers=H, json={"target_type": "by_date", "target_amount": 600,
+                                                                   "target_date": budget.add_months(m, 2) + "-01"})
+    p = client.get(f"/api/plan?month={m}").json()
+    cats = {c["name"]: c for g in p["groups"] for c in g["categories"]}
+    assert cats["Groceries"]["needed"] == 150 and cats["Travel"]["needed"] == 200 and cats["Travel"]["status"] == "under"
+    p = client.post(f"/api/plan/{m}/auto-assign", headers=H).json()
+    assert p["ready_to_assign"] == 370
+    p = client.post(f"/api/plan/{m}/move", headers=H, json={"from_id": ids["Groceries"], "to_id": ids["Dining Out"], "amount": 25}).json()
+    cats = {c["name"]: c for g in p["groups"] for c in g["categories"]}
+    assert cats["Dining Out"]["assigned"] == 25 and cats["Groceries"]["assigned"] == 125 and p["ready_to_assign"] == 370
+
+
+def test_groups_and_categories_crud(env):
+    client, *_ = env
+    login(client)
+    gid = client.post("/api/groups", headers=H, json={"name": "Goals"}).json()["id"]
+    cid = client.post("/api/categories", headers=H, json={"group_id": gid, "name": "Ski Trip"}).json()["id"]
+    client.patch(f"/api/groups/{gid}", headers=H, json={"name": "Big Goals"})
+    names = [g["name"] for g in client.get("/api/plan").json()["groups"]]
+    assert "Big Goals" in names
+    assert client.delete(f"/api/groups/{gid}", headers=H).status_code == 400
+    client.patch(f"/api/categories/{cid}", headers=H, json={"hidden": True})
+    assert client.patch(f"/api/categories/{cid}", headers=H, json={"target_type": "weird"}).status_code == 400
+
+
+def test_manual_transaction_and_reports(env):
+    client, *_ = env
+    login(client)
+    link(client)
+    tid = client.post("/api/transactions", headers=H, json={"date": "2026-01-02", "payee": "Cash lunch", "amount": -8}).json()["id"]
+    assert client.get("/api/plan").json()["uncategorized"] >= 1
+    r = client.get("/api/reports?span=all").json()
+    assert r["spent"] > 0 and r["merchants"] and len(r["inout"]) == 12 and len(r["weekday"]) == 7
+    assert r["facts"]["coffee_count"] == 1 and r["facts"]["biggest"]["merchant"] == "KROGER"
+    assert "Transfers" not in [c["name"] for c in r["by_category"]]
+    client.delete(f"/api/transactions/{tid}", headers=H)
+    assert tid not in txs(client, 3650)
+    s = client.put("/api/settings", headers=H, json={"accent": "ocean", "glow": False, "evil": 1}).json()
+    assert s == {"accent": "ocean", "glow": False}
 
 
 # ---------- unit ----------
@@ -202,8 +278,8 @@ def test_clean_merchant():
     assert clean_merchant("anything", "Chipotle") == "CHIPOTLE"
 
 
-def test_auto_category():
-    assert auto_category("LYFT RIDE SAT 8PM") == "Transportation"
-    assert auto_category("PAYMENT THANK YOU", "FOOD_AND_DRINK") == "Transfers & Payments"
-    assert auto_category("X", "FOOD_AND_DRINK", "FOOD_AND_DRINK_GROCERIES") == "Groceries"
-    assert auto_category("RANDOM LLC") == "Other"
+def test_auto_key():
+    assert auto_key("LYFT RIDE SAT 8PM") == "transport"
+    assert auto_key("PAYMENT THANK YOU", "FOOD_AND_DRINK") == "transfer"
+    assert auto_key("X", "FOOD_AND_DRINK", "FOOD_AND_DRINK_GROCERIES") == "groceries"
+    assert auto_key("RANDOM LLC") == "other"

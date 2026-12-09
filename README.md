@@ -47,7 +47,33 @@ Sandbox and production use separate database files, so test data never mixes wit
 
 **Plaid's free Trial plan** allows 10 bank links in total, and removing a link does **not** give the slot back. Avoid linking and unlinking for fun; use sandbox for that.
 
-### 3. Use it on your phone
+### Run it on an Android phone instead (the phone is the server)
+
+Your phone is always on, so it makes a good home for BurnRate. Your laptop then opens it from the phone.
+
+1. Install **F-Droid** (f-droid.org), then **Termux** from F-Droid. The Play Store version of Termux is outdated.
+2. Samsung: Settings → Apps → Termux → Battery → **Unrestricted**, so Android doesn't kill it.
+3. Install **Tailscale** on the phone and the laptop, signed in to the same account.
+4. In Termux:
+   ```bash
+   pkg update && pkg upgrade -y
+   pkg install -y python git rust python-cryptography gh iproute2
+   gh auth login                      # pick GitHub.com, HTTPS, log in with a browser
+   gh repo clone sage123terrier/BurnRate ~/BurnRate
+   bash ~/BurnRate/scripts/start-phone.sh
+   ```
+   The first run takes 5–10 minutes while Python packages build, then asks your setup questions.
+5. On the phone, open `http://127.0.0.1:8000` in Chrome → ⋮ → **Add to Home screen**.
+6. On the laptop, open `http://<phone's Tailscale IP>:8000`. The Tailscale app on the phone shows the IP (starts with 100.).
+7. Start it automatically when the phone boots: install **Termux:Boot** from F-Droid, open it once, then in Termux run
+   ```bash
+   mkdir -p ~/.termux/boot && cp ~/BurnRate/scripts/termux-boot.sh ~/.termux/boot/burnrate && chmod +x ~/.termux/boot/burnrate
+   ```
+   After that, BurnRate is always running and the home-screen icon just opens it. To update later: `cd ~/BurnRate && git pull`, then restart the phone (or run start-phone.sh).
+
+Only this phone and your Tailscale devices can connect (anyone else on the same Wi-Fi gets refused).
+
+### 3. Use it on your phone (laptop as the server)
 
 1. Install [Tailscale](https://tailscale.com/download) on your computer and phone, and sign in to the same account on both.
 2. On the computer, run `tailscale serve --bg 8000`. It prints an address like `https://your-pc.tail1234.ts.net`. Only your own devices can reach it.

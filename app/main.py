@@ -3,19 +3,22 @@
 Run:  uvicorn app.main:app --host 127.0.0.1 --port 8000
 """
 import asyncio
+import ipaddress
+import json
 import logging
 import os
-from collections import defaultdict
+import secrets
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import budget
 from . import db as dbmod
-from .categorize import CATEGORIES, NON_SPENDING
+from .budget import r2
 from .config import ROOT, Settings, load_settings
 from .security import LoginLimiter, Sessions, TokenVault, verify_password
 from .plaid import PlaidClient, PlaidError
@@ -53,9 +56,53 @@ class LinkBody(BaseModel):
     institution: str = Field(default="Bank", max_length=200)
 
 
-class CategoryBody(BaseModel):
-    category: str
+class AmountBody(BaseModel):
+    amount: float = Field(ge=-1e9, le=1e9)
+
+
+class MoveBody(BaseModel):
+    from_id: int | None = None
+    to_id: int | None = None
+    amount: float = Field(gt=0, le=1e9)
+
+
+class NameBody(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+class GroupBody(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=60)
+    hidden: bool | None = None
+    sort: int | None = None
+
+
+class NewCategoryBody(BaseModel):
+    group_id: int
+    name: str = Field(min_length=1, max_length=60)
+
+
+class CategoryEditBody(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=60)
+    group_id: int | None = None
+    hidden: bool | None = None
+    sort: int | None = None
+    target_type: str | None = None
+    target_amount: float | None = Field(default=None, ge=0, le=1e9)
+    target_date: str | None = Field(default=None, max_length=10)
+
+
+class TxEditBody(BaseModel):
+    category_id: int | None = None
     apply_to_merchant: bool = False
+    memo: str | None = None
+
+
+class NewTxBody(BaseModel):
+    date: date
+    payee: str = Field(min_length=1, max_length=80)
+    amount: float = Field(ge=-1e9, le=1e9)
+    category_id: int | None = None
+    memo: str | None = Field(default=None, max_length=200)
 
 
 def create_app(settings: Settings | None = None, plaid: PlaidClient | None = None) -> FastAPI:
@@ -94,6 +141,22 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+    allowed = [ipaddress.ip_network(n.strip()) for n in os.environ.get(
+        "ALLOWED_CLIENTS", "127.0.0.1/32,::1/128,100.64.0.0/10,fd7a:115c:a1e0::/48").split(",") if n.strip()]
+
+    @app.middleware("http")
+    async def only_my_devices(request: Request, call_next):
+        # This device plus Tailscale addresses only; anyone else on the same Wi-Fi is refused
+        try:
+            ip = ipaddress.ip_address(request.client.host if request.client else "")
+        except ValueError:
+            ip = None
+        if ip is None and request.client and request.client.host == "testclient":
+            return await call_next(request)
+        if ip is None or not any(ip in n for n in allowed):
+            return JSONResponse({"detail": "Not allowed from this network"}, status_code=403)
+        return await call_next(request)
+
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
         # Simple CSRF guard: state-changing API calls must come from our own JS
@@ -120,7 +183,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     def index(request: Request):
         if not sessions.valid(request.cookies.get(COOKIE)):
             return RedirectResponse("/login", status_code=303)
-        return FileResponse(STATIC / "index.html")
+        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
 
     @app.get("/login")
     def login_page():
@@ -153,7 +216,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     # ---------- bank links ----------
     @app.get("/api/config", dependencies=auth)
     def config():
-        return {"environment": settings.plaid_env, "categories": CATEGORIES}
+        return {"environment": settings.plaid_env}
 
     @app.post("/api/link-token", dependencies=auth)
     def link_token(item_id: str | None = None):
@@ -231,88 +294,175 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     async def sync_now():
         return await run_sync()
 
-    # ---------- transactions ----------
-    @app.get("/api/transactions", dependencies=auth)
-    def list_transactions(days: int = 30, category: str | None = None, q: str | None = None, limit: int = 500):
-        since = (date.today() - timedelta(days=max(1, min(days, 3650)))).isoformat()
-        sql = f"""SELECT t.id, t.date, t.description, t.merchant, t.amount, t.status,
-                         {CAT_SQL} AS category, t.user_category IS NOT NULL AS edited,
-                         a.name AS account, a.last_four
-                  FROM {TX_FROM} WHERE t.date >= ?"""
-        params: list = [since]
-        if category:
-            sql += f" AND {CAT_SQL} = ?"
-            params.append(category)
-        if q:
-            sql += " AND (t.description LIKE ? OR t.merchant LIKE ?)"
-            params += [f"%{q}%", f"%{q}%"]
-        sql += " ORDER BY t.date DESC, t.id LIMIT ?"
-        params.append(max(1, min(limit, 5000)))
-        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+    # ---------- plan ----------
+    def month_param(month: str | None) -> str:
+        if month and len(month) == 7 and month[4] == "-":
+            return month
+        return budget.this_month()
 
-    @app.patch("/api/transactions/{tx_id}", dependencies=auth)
-    def set_category(tx_id: str, body: CategoryBody):
-        if body.category not in CATEGORIES:
-            raise HTTPException(status_code=400, detail="Unknown category")
-        row = conn.execute("SELECT merchant FROM transactions WHERE id = ?", (tx_id,)).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Transaction not found")
-        if body.apply_to_merchant:
-            conn.execute(
-                "INSERT INTO merchant_rules (merchant, category) VALUES (?, ?) "
-                "ON CONFLICT(merchant) DO UPDATE SET category = excluded.category",
-                (row["merchant"], body.category),
-            )
-            # The rule now decides, so clear one-off edits for this merchant
-            conn.execute("UPDATE transactions SET user_category = NULL WHERE merchant = ?", (row["merchant"],))
-        else:
-            conn.execute("UPDATE transactions SET user_category = ? WHERE id = ?", (body.category, tx_id))
+    @app.get("/api/plan", dependencies=auth)
+    def get_plan(month: str | None = None):
+        return budget.plan(conn, month_param(month))
+
+    @app.put("/api/plan/{month}/{cid}", dependencies=auth)
+    def put_assigned(month: str, cid: int, body: AmountBody):
+        budget.set_assigned(conn, month_param(month), cid, body.amount)
+        conn.commit()
+        return budget.plan(conn, month_param(month))
+
+    @app.post("/api/plan/{month}/move", dependencies=auth)
+    def move_money(month: str, body: MoveBody):
+        budget.move(conn, month_param(month), body.from_id, body.to_id, body.amount)
+        return budget.plan(conn, month_param(month))
+
+    @app.post("/api/plan/{month}/auto-assign", dependencies=auth)
+    def auto_assign(month: str):
+        budget.auto_assign(conn, month_param(month))
+        return budget.plan(conn, month_param(month))
+
+    # ---------- categories ----------
+    @app.get("/api/categories", dependencies=auth)
+    def categories():
+        groups = [dict(g) for g in conn.execute("SELECT id, name, hidden FROM groups ORDER BY sort, id")]
+        cats = [dict(c) for c in conn.execute("SELECT id, group_id, name, kind, hidden FROM categories ORDER BY sort, id")]
+        return {"groups": groups, "categories": cats}
+
+    @app.post("/api/groups", dependencies=auth)
+    def add_group(body: NameBody):
+        sort = conn.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM groups").fetchone()[0]
+        gid = conn.execute("INSERT INTO groups (name, sort) VALUES (?, ?)", (body.name, sort)).lastrowid
+        conn.commit()
+        return {"id": gid}
+
+    @app.patch("/api/groups/{gid}", dependencies=auth)
+    def edit_group(gid: int, body: GroupBody):
+        for field in ("name", "hidden", "sort"):
+            value = getattr(body, field)
+            if value is not None:
+                conn.execute(f"UPDATE groups SET {field} = ? WHERE id = ?", (value, gid))
         conn.commit()
         return {"ok": True}
 
-    # ---------- charts ----------
-    @app.get("/api/spending", dependencies=auth)
-    def spending(days: int = 30):
-        days = max(1, min(days, 3650))
-        start = date.today() - timedelta(days=days - 1)
-        rows = conn.execute(
-            f"SELECT t.date AS date, {CAT_SQL} AS category, -t.amount AS spent FROM {TX_FROM} "
-            "WHERE t.date >= ? AND t.amount < 0",
-            (start.isoformat(),),
-        ).fetchall()
+    @app.delete("/api/groups/{gid}", dependencies=auth)
+    def delete_group(gid: int):
+        if conn.execute("SELECT 1 FROM categories WHERE group_id = ?", (gid,)).fetchone():
+            raise HTTPException(400, "Move or delete its categories first")
+        conn.execute("DELETE FROM groups WHERE id = ?", (gid,))
+        conn.commit()
+        return {"ok": True}
 
-        if days <= 31:
-            bucket, label = (lambda d: d), (lambda d: d.strftime("%b %d"))
-            keys = [start + timedelta(days=i) for i in range(days)]
-        elif days <= 180:
-            bucket = lambda d: d - timedelta(days=d.weekday())  # week starting Monday
-            label = lambda d: "Wk " + d.strftime("%b %d")
-            first = bucket(start)
-            keys = [first + timedelta(weeks=i) for i in range((date.today() - first).days // 7 + 1)]
+    @app.post("/api/categories", dependencies=auth)
+    def add_category(body: NewCategoryBody):
+        sort = conn.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM categories WHERE group_id = ?", (body.group_id,)).fetchone()[0]
+        cid = conn.execute("INSERT INTO categories (group_id, name, sort) VALUES (?, ?, ?)", (body.group_id, body.name, sort)).lastrowid
+        conn.commit()
+        return {"id": cid}
+
+    @app.patch("/api/categories/{cid}", dependencies=auth)
+    def edit_category(cid: int, body: CategoryEditBody):
+        data = body.model_dump(exclude_unset=True)
+        if data.get("target_type") not in (None, "monthly", "by_date", "balance"):
+            raise HTTPException(400, "Bad target type")
+        for field, value in data.items():
+            conn.execute(f"UPDATE categories SET {field} = ? WHERE id = ?", (value, cid))
+        conn.commit()
+        return {"ok": True}
+
+    @app.delete("/api/categories/{cid}", dependencies=auth)
+    def remove_category(cid: int, move_to: int):
+        kinds = {r["id"]: r["kind"] for r in conn.execute("SELECT id, kind FROM categories WHERE id IN (?, ?)", (cid, move_to))}
+        if kinds.get(cid) != "budget" or move_to not in kinds or cid == move_to:
+            raise HTTPException(400, "Pick another category to move everything into")
+        budget.delete_category(conn, cid, move_to)
+        return {"ok": True}
+
+    # ---------- transactions ----------
+    @app.get("/api/transactions", dependencies=auth)
+    def list_transactions(days: int = 90, category_id: int | None = None, uncategorized: bool = False,
+                          account_id: str | None = None, q: str | None = None, month: str | None = None,
+                          limit: int = 400):
+        sql = (f"SELECT t.id, t.date, t.description, t.merchant, t.amount, t.status, t.memo, t.manual, "
+               f"{budget.EFFECTIVE} AS category_id, c.name AS category, c.kind, t.category_id IS NOT NULL AS edited, "
+               f"a.name AS account, a.last_four FROM {budget.TX_JOIN} JOIN accounts a ON a.id = t.account_id "
+               f"LEFT JOIN categories c ON c.id = {budget.EFFECTIVE} WHERE 1=1")
+        params: list = []
+        if month:
+            sql += " AND substr(t.date,1,7) = ?"
+            params.append(month)
         else:
-            bucket, label = (lambda d: d.replace(day=1)), (lambda d: d.strftime("%b %Y"))
-            keys, k = [], start.replace(day=1)
-            while k <= date.today():
-                keys.append(k)
-                k = (k.replace(day=28) + timedelta(days=4)).replace(day=1)
+            sql += " AND t.date >= ?"
+            params.append((date.today() - timedelta(days=max(1, min(days, 3650)))).isoformat())
+        if uncategorized:
+            sql += f" AND {budget.EFFECTIVE} IS NULL"
+        if category_id:
+            sql += f" AND {budget.EFFECTIVE} = ?"
+            params.append(category_id)
+        if account_id:
+            sql += " AND t.account_id = ?"
+            params.append(account_id)
+        if q:
+            sql += " AND (t.description LIKE ? OR t.merchant LIKE ? OR t.memo LIKE ?)"
+            params += [f"%{q}%"] * 3
+        sql += " ORDER BY t.date DESC, t.id LIMIT ?"
+        params.append(max(1, min(limit, 5000)))
+        return [dict(r) for r in conn.execute(sql, params)]
 
-        by_cat: dict[str, float] = defaultdict(float)
-        series: dict[str, dict] = defaultdict(lambda: defaultdict(float))
-        for r in rows:
-            if r["category"] in NON_SPENDING:
-                continue
-            d = datetime.strptime(r["date"], "%Y-%m-%d").date()
-            by_cat[r["category"]] += r["spent"]
-            series[r["category"]][bucket(d)] += r["spent"]
+    @app.patch("/api/transactions/{tx_id}", dependencies=auth)
+    def edit_transaction(tx_id: str, body: TxEditBody):
+        row = conn.execute("SELECT merchant FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Transaction not found")
+        if body.memo is not None:
+            conn.execute("UPDATE transactions SET memo = ? WHERE id = ?", (body.memo[:200], tx_id))
+        if body.category_id is not None:
+            if not conn.execute("SELECT 1 FROM categories WHERE id = ?", (body.category_id,)).fetchone():
+                raise HTTPException(400, "Unknown category")
+            if body.apply_to_merchant:
+                conn.execute("INSERT INTO merchant_rules VALUES (?, ?) ON CONFLICT(merchant) DO UPDATE SET category_id = excluded.category_id",
+                             (row["merchant"], body.category_id))
+                conn.execute("UPDATE transactions SET category_id = NULL WHERE merchant = ?", (row["merchant"],))
+            else:
+                conn.execute("UPDATE transactions SET category_id = ? WHERE id = ?", (body.category_id, tx_id))
+        conn.commit()
+        return {"ok": True}
 
-        cats = sorted(by_cat, key=by_cat.get, reverse=True)
-        return {
-            "days": days,
-            "total": round(sum(by_cat.values()), 2),
-            "by_category": [{"category": c, "total": round(by_cat[c], 2)} for c in cats],
-            "labels": [label(k) for k in keys],
-            "series": [{"category": c, "values": [round(series[c].get(k, 0.0), 2) for k in keys]} for c in cats],
-        }
+    @app.post("/api/transactions", dependencies=auth)
+    def add_transaction(body: NewTxBody):
+        tx_id = "manual_" + secrets.token_hex(8)
+        conn.execute("INSERT INTO transactions (id, account_id, date, description, merchant, amount, status, auto_key, "
+                     "category_id, memo, manual) VALUES (?, 'manual', ?, ?, ?, ?, 'posted', 'manual', ?, ?, 1)",
+                     (tx_id, body.date.isoformat(), body.payee, body.payee.upper()[:60], r2(body.amount), body.category_id, body.memo))
+        conn.commit()
+        return {"id": tx_id}
+
+    @app.delete("/api/transactions/{tx_id}", dependencies=auth)
+    def delete_transaction(tx_id: str):
+        conn.execute("DELETE FROM transactions WHERE id = ? AND manual = 1", (tx_id,))
+        conn.commit()
+        return {"ok": True}
+
+    # ---------- reports, accounts, settings ----------
+    @app.get("/api/reports", dependencies=auth)
+    def get_reports(span: str = "year"):
+        return budget.reports(conn, span if span in ("month", "year", "all") else "year")
+
+    @app.get("/api/accounts", dependencies=auth)
+    def accounts():
+        return [dict(r) for r in conn.execute(
+            "SELECT id, name, type, last_four, institution, balance, item_id FROM accounts ORDER BY item_id IS NULL, institution, name")]
+
+    @app.get("/api/settings", dependencies=auth)
+    def get_settings():
+        return {r["key"]: json.loads(r["value"]) for r in conn.execute("SELECT key, value FROM settings")}
+
+    @app.put("/api/settings", dependencies=auth)
+    def put_settings(body: dict):
+        for key in ("accent", "positive", "glow"):
+            if key in body:
+                conn.execute("INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                             (key, json.dumps(body[key])))
+        conn.commit()
+        return get_settings()
 
     return app
 

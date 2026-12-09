@@ -3,71 +3,26 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0f1115">
+  <meta name="theme-color" content="#121110">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>BurnRate</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="/static/icon.svg">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <header class="top">
-    <h1>BurnRate</h1>
-    <div class="actions">
-      <button id="sync-btn" class="ghost" title="Pull new transactions">Sync</button>
-      <button id="link-btn">Link bank</button>
-      <button id="logout-btn" class="ghost">Log out</button>
-    </div>
-  </header>
-
-  <div id="banner" class="banner hidden"></div>
-
-  <main>
-    <nav class="ranges" id="ranges">
-      <button data-days="7">7D</button>
-      <button data-days="30" class="active">30D</button>
-      <button data-days="90">90D</button>
-      <button data-days="365">1Y</button>
-    </nav>
-
-    <section class="card">
-      <div class="total-row">
-        <div>
-          <div class="muted small">Spent</div>
-          <div id="total" class="total">$0</div>
-        </div>
-        <div class="muted small" id="range-label">Last 30 days</div>
-      </div>
-      <div class="donut-wrap"><canvas id="donut"></canvas></div>
-      <ul id="legend" class="legend"></ul>
-    </section>
-
-    <section class="card">
-      <h2>Over time</h2>
-      <div class="bar-wrap"><canvas id="bars"></canvas></div>
-    </section>
-
-    <section class="card">
-      <div class="tx-head">
-        <h2>Transactions</h2>
-        <button id="clear-filter" class="chip hidden"></button>
-      </div>
-      <input id="search" type="search" placeholder="Search merchants" autocomplete="off">
-      <ul id="tx-list" class="tx-list"></ul>
-      <p id="empty" class="muted center hidden">No transactions yet. Link your bank to get started.</p>
-    </section>
-
-    <section class="card" id="links-card">
-      <h2>Linked banks</h2>
-      <ul id="links" class="links"></ul>
-    </section>
-  </main>
-
-  <div id="toast" class="toast hidden"></div>
-
-  <script src="/static/vendor/chart.umd.min.js"></script>
+  <nav id="nav" aria-label="Main">
+    <div class="brand"><img src="/static/icon.svg" width="26" height="26" alt="">BurnRate</div>
+    <a href="#plan" data-v="plan"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 10h18M9 10v10"/></svg>Plan</a>
+    <a href="#tx" data-v="tx"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>Transactions</a>
+    <a href="#reports" data-v="reports"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Reports</a>
+    <a href="#settings" data-v="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18"/></svg>Accounts</a>
+  </nav>
+  <main id="view"></main>
+  <div id="sheet" class="hidden"></div>
+  <div id="toast" class="hidden" role="status"></div>
   <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
   <script src="/static/app.js"></script>
 </body>

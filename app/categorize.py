@@ -1,111 +1,65 @@
-"""Turn raw bank transactions into categories.
+"""Pick a category key for a bank transaction.
 
-Priority (highest first):
-  1. A category you set by hand on that transaction
-  2. A merchant rule you created ("always put CHIPOTLE in Dining")
-  3. Plaid's own category for the transaction (personal_finance_category)
-  4. Keyword matching on the description
-  5. "Other"
+Keys are stable ids ("dining", "groceries", ...) that map to your editable
+categories through the category_keys table, so renaming or merging categories
+never breaks auto-categorization.
+
+Order: transfer/income keywords > Plaid detailed > Plaid primary > keywords > "other".
 """
 import re
 
-CATEGORIES = [
-    "Dining",
-    "Groceries",
-    "Transportation",
-    "Shopping",
-    "Entertainment",
-    "Bills & Utilities",
-    "Subscriptions",
-    "Health",
-    "Travel",
-    "Education",
-    "Income",
-    "Transfers & Payments",
-    "Other",
-]
-
-# Categories that are not "spending" (kept out of the charts)
-NON_SPENDING = {"Income", "Transfers & Payments"}
-
-# Plaid personal_finance_category: specific "detailed" values first, then the broad "primary" ones
 PLAID_DETAILED = {
-    "FOOD_AND_DRINK_GROCERIES": "Groceries",
-    "GENERAL_SERVICES_EDUCATION": "Education",
-    "GENERAL_SERVICES_INSURANCE": "Bills & Utilities",
-    "GENERAL_SERVICES_AUTOMOTIVE": "Transportation",
-    "GENERAL_MERCHANDISE_PHARMACIES_AND_SUPPLEMENTS": "Health",
-    "ENTERTAINMENT_TV_AND_MOVIES": "Subscriptions",
-    "ENTERTAINMENT_MUSIC_AND_AUDIO": "Subscriptions",
+    "FOOD_AND_DRINK_GROCERIES": "groceries",
+    "GENERAL_SERVICES_EDUCATION": "education",
+    "GENERAL_SERVICES_INSURANCE": "bills",
+    "GENERAL_SERVICES_AUTOMOTIVE": "transport",
+    "GENERAL_MERCHANDISE_PHARMACIES_AND_SUPPLEMENTS": "health",
+    "ENTERTAINMENT_TV_AND_MOVIES": "subscriptions",
+    "ENTERTAINMENT_MUSIC_AND_AUDIO": "subscriptions",
 }
 PLAID_PRIMARY = {
-    "FOOD_AND_DRINK": "Dining",
-    "TRANSPORTATION": "Transportation",
-    "TRAVEL": "Travel",
-    "GENERAL_MERCHANDISE": "Shopping",
-    "HOME_IMPROVEMENT": "Shopping",
-    "ENTERTAINMENT": "Entertainment",
-    "RENT_AND_UTILITIES": "Bills & Utilities",
-    "BANK_FEES": "Bills & Utilities",
-    "GOVERNMENT_AND_NON_PROFIT": "Other",
-    "MEDICAL": "Health",
-    "PERSONAL_CARE": "Health",
-    "INCOME": "Income",
-    "TRANSFER_IN": "Transfers & Payments",
-    "TRANSFER_OUT": "Transfers & Payments",
-    "LOAN_PAYMENTS": "Transfers & Payments",
-    "GENERAL_SERVICES": None,  # too broad; fall through to keywords
+    "FOOD_AND_DRINK": "dining", "TRANSPORTATION": "transport", "TRAVEL": "travel",
+    "GENERAL_MERCHANDISE": "shopping", "HOME_IMPROVEMENT": "shopping", "ENTERTAINMENT": "fun",
+    "RENT_AND_UTILITIES": "bills", "BANK_FEES": "bills", "MEDICAL": "health", "PERSONAL_CARE": "health",
+    "GOVERNMENT_AND_NON_PROFIT": "other", "INCOME": "income",
+    "TRANSFER_IN": "transfer", "TRANSFER_OUT": "transfer", "LOAN_PAYMENTS": "transfer",
 }
-
-KEYWORDS: list[tuple[str, str]] = [
-    # Transfers and card payments first so they never count as spending
-    (r"autopay|payment thank you|online payment|card payment|transfer|zelle|venmo|cash app|paypal inst xfer", "Transfers & Payments"),
-    (r"payroll|direct dep|salary|interest paid", "Income"),
-    (r"uber eats|doordash|grubhub|postmates|chipotle|mcdonald|starbucks|dunkin|chick-fil-a|panera|taco bell|wendy|subway|domino|pizza|cafe|coffee|restaurant|grill|sushi|burger|bbq|diner|kitchen|bakery|tst\*|sq \*", "Dining"),
-    (r"uber|lyft|shell|exxon|mobil|chevron|bp |marathon|speedway|sunoco|citgo|parking|parkmobile|toll|ezpass|e-zpass|amtrak|nj transit|metro|transit|gas station", "Transportation"),
-    (r"kroger|walmart grocery|whole foods|trader joe|aldi|publix|meijer|costco|safeway|wegmans|stop & shop|shoprite|h-e-b|food lion|instacart|market", "Groceries"),
-    (r"netflix|spotify|hulu|disney\+|youtube premium|apple\.com/bill|icloud|google storage|openai|chatgpt|anthropic|claude\.ai|adobe|microsoft 365|amazon prime", "Subscriptions"),
-    (r"amazon|amzn|target|best buy|walmart|ebay|etsy|nike|apple store|home depot|lowe's|ikea|uniqlo|zara", "Shopping"),
-    (r"steam|playstation|xbox|nintendo|amc |regal|cinema|ticketmaster|stubhub|bowling", "Entertainment"),
-    (r"verizon|at&t|t-mobile|comcast|xfinity|spectrum|duke energy|electric|water bill|insurance|geico|progressive|state farm", "Bills & Utilities"),
-    (r"cvs|walgreens|pharmacy|dental|medical|clinic|hospital|planet fitness|gym", "Health"),
-    (r"airline|delta air|united air|american air|southwest|jetblue|spirit air|frontier|hotel|marriott|hilton|hyatt|airbnb|expedia|booking\.com", "Travel"),
-    (r"purdue|tuition|bookstore|chegg|coursera|udemy", "Education"),
+KEYWORDS = [
+    (r"autopay|payment thank you|online payment|card payment|transfer|zelle|venmo|cash app|paypal inst xfer", "transfer"),
+    (r"payroll|direct dep|salary|interest paid", "income"),
+    (r"uber eats|doordash|grubhub|chipotle|mcdonald|starbucks|dunkin|chick-fil-a|panera|taco bell|wendy|subway|domino|pizza|cafe|coffee|restaurant|grill|sushi|burger|bbq|diner|bakery|bagel|tst\*", "dining"),
+    (r"uber|lyft|shell|exxon|mobil|chevron|marathon|speedway|sunoco|citgo|parking|toll|ezpass|amtrak|transit|gas station", "transport"),
+    (r"kroger|whole foods|trader joe|aldi|publix|meijer|costco|safeway|wegmans|shoprite|food lion|instacart|market", "groceries"),
+    (r"netflix|spotify|hulu|disney\+|youtube premium|apple\.com/bill|icloud|google storage|openai|chatgpt|claude\.ai|adobe|microsoft 365|amazon prime", "subscriptions"),
+    (r"amazon|amzn|target|best buy|walmart|ebay|etsy|nike|apple store|home depot|lowe's|ikea", "shopping"),
+    (r"steam|playstation|xbox|nintendo|amc |regal|cinema|ticketmaster|stubhub|bowling", "fun"),
+    (r"verizon|at&t|t-mobile|comcast|xfinity|spectrum|electric|water bill|insurance|geico|progressive|rent", "bills"),
+    (r"cvs|walgreens|pharmacy|dental|medical|clinic|hospital|gym|fitness", "health"),
+    (r"airline|delta air|united air|american air|southwest|jetblue|hotel|marriott|hilton|airbnb|expedia", "travel"),
+    (r"purdue|tuition|bookstore|chegg|coursera|udemy", "education"),
 ]
-_COMPILED = [(re.compile(p, re.IGNORECASE), c) for p, c in KEYWORDS]
-
-_NOISE = re.compile(
-    r"^(tst\*|sq \*|sp \*|pp\*|paypal \*|dd \*|pos |debit card purchase |purchase )|"
-    r"(\s+#?\d{3,}.*$)|(\s+[A-Z]{2}\s*$)",
-    re.IGNORECASE,
-)
+_RX = [(re.compile(p, re.I), k) for p, k in KEYWORDS]
+_NOISE = re.compile(r"^(tst\*|sq \*|sp \*|pp\*|paypal \*|dd \*|pos |debit card purchase |purchase )|(\s+#?\d{3,}.*$)|(\s+[A-Z]{2}\s*$)", re.I)
+COFFEE = re.compile(r"starbucks|dunkin|coffee|cafe|espresso|peet", re.I)
 
 
-def clean_merchant(description: str, counterparty: str | None = None) -> str:
-    """Best-effort merchant name: prefer the bank's counterparty, else tidy the description."""
-    if counterparty and counterparty.strip():
-        return counterparty.strip().upper()[:60]
+def clean_merchant(description: str, merchant_name: str | None = None) -> str:
+    if merchant_name and merchant_name.strip():
+        return merchant_name.strip().upper()[:60]
     name = description.strip()
     for _ in range(3):
         name = _NOISE.sub("", name).strip()
-    name = re.sub(r"\s{2,}", " ", name)
-    return (name or description.strip()).upper()[:60]
+    return (re.sub(r"\s{2,}", " ", name) or description.strip()).upper()[:60]
 
 
-def auto_category(description: str, primary: str | None = None, detailed: str | None = None) -> str:
-    # Keyword rules for transfers/payments win, so a card payment is never counted as spending
-    for pattern, category in _COMPILED[:2]:
-        if pattern.search(description):
-            return category
-    mapped = PLAID_DETAILED.get(detailed or "") or PLAID_PRIMARY.get(primary or "")
-    if mapped:
-        return mapped
-    for pattern, category in _COMPILED:
-        if pattern.search(description):
-            return category
-    return "Other"
-
-
-def effective_category(row) -> str:
-    """The category shown in the app for a DB row (user > merchant rule > auto)."""
-    return row["user_category"] or row["rule_category"] or row["auto_category"]
+def auto_key(description: str, primary: str | None = None, detailed: str | None = None) -> str:
+    for rx, key in _RX[:2]:
+        if rx.search(description):
+            return key
+    key = PLAID_DETAILED.get(detailed or "") or PLAID_PRIMARY.get(primary or "")
+    if key:
+        return key
+    for rx, key in _RX[2:]:
+        if rx.search(description):
+            return key
+    return "other"
