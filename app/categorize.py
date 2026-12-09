@@ -53,13 +53,19 @@ def clean_merchant(description: str, merchant_name: str | None = None) -> str:
 
 
 def auto_key(description: str, primary: str | None = None, detailed: str | None = None) -> str:
+    return guess(description, primary, detailed)[0]
+
+
+def guess(description: str, primary: str | None = None, detailed: str | None = None,
+          confidence: str | None = None) -> tuple[str, bool]:
+    """Returns (category key, unsure). Unsure = nothing really matched, or Plaid said its guess is weak."""
     for rx, key in _RX[:2]:
         if rx.search(description):
-            return key
+            return key, False
     key = PLAID_DETAILED.get(detailed or "") or PLAID_PRIMARY.get(primary or "")
     if key:
-        return key
+        return key, (confidence or "").upper() in ("LOW", "UNKNOWN")
     for rx, key in _RX[2:]:
         if rx.search(description):
-            return key
-    return "other"
+            return key, False
+    return "other", True

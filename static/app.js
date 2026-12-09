@@ -38,7 +38,7 @@ function s(tag, attrs, ...kids) {
 }
 const ICON = {
   left: "M15 18l-6-6 6-6", right: "M9 18l6-6-6-6", undo: "M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3", redo: "M15 14l5-5-5-5M20 9H10a6 6 0 0 0 0 12h3",
-  clock: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2", down: "M6 9l6 6 6-6", close: "M6 6l12 12M18 6L6 18", menu: "M4 6h16M7 12h10M10 18h4",
+  clock: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2", sync: "M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5", down: "M6 9l6 6 6-6", close: "M6 6l12 12M18 6L6 18", menu: "M4 6h16M7 12h10M10 18h4",
   plan: "M3 7a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3zM3 10h18M9 10v10", tx: "M4 6h16M4 12h16M4 18h10",
   reports: "M4 20V10M10 20V4M16 20v-7M22 20H2", gear: "M3 8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18",
 };
@@ -55,10 +55,10 @@ async function api(path, method = "GET", body) {
 let toastTimer;
 function toast(msg, action, onAction) {
   const t = $("#toast");
-  t.replaceChildren(h("span", {}, msg), action && h("button", { onclick: () => { t.classList.add("hidden"); onAction(); } }, action));
-  t.classList.remove("hidden");
+  t.replaceChildren(h("span", {}, msg), action && h("button", { onclick: () => { t.classList.add("out"); onAction(); } }, action));
+  t.classList.remove("hidden"); void t.offsetWidth; t.classList.remove("out");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add("hidden"), action ? 7000 : 3200);
+  toastTimer = setTimeout(() => t.classList.add("out"), action ? 7000 : 3200);
 }
 const run = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message); } };
 
@@ -116,6 +116,7 @@ function renderSide() {
 
 function route() {
   state.view = (location.hash.slice(1) || "plan").split("?")[0];
+  if (state.view === "review") { state.view = "tx"; state.tx.filter = "review"; history.replaceState(null, "", "#tx"); }
   document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("on", a.dataset.v === state.view));
   closeSheet();
   renderSide();
@@ -124,16 +125,25 @@ function route() {
 }
 window.addEventListener("hashchange", route);
 // refresh when you come back to the app (keeps phone + laptop in step)
-document.addEventListener("visibilitychange", () => { if (!document.hidden && $("#sheet").classList.contains("hidden")) route(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("#sheet").classList.contains("show")) route(); });
 
 // ================================================================ sheets
+let sheetTimer;
 function openSheet(...content) {
   const sh = $("#sheet");
+  clearTimeout(sheetTimer);
+  const wasOpen = sh.classList.contains("show");
   sh.replaceChildren(h("div", { class: "sheetp", onclick: (e) => e.stopPropagation() }, h("div", { class: "handle" }), content));
   sh.onclick = closeSheet;
   sh.classList.remove("hidden");
+  if (!wasOpen) { void sh.offsetWidth; sh.classList.add("show"); } else sh.querySelector(".sheetp").classList.add("swap");
 }
-function closeSheet() { $("#sheet").classList.add("hidden"); }
+function closeSheet() {
+  const sh = $("#sheet");
+  if (!sh.classList.contains("show")) return sh.classList.add("hidden");
+  sh.classList.remove("show");
+  sheetTimer = setTimeout(() => sh.classList.add("hidden"), 300);
+}
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeSheet();
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && state.view === "plan" && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) {
@@ -155,6 +165,11 @@ const undo = run(async () => { const r = await api("/api/undo", "POST"); if (r.c
 const redo = run(async () => { const r = await api("/api/redo", "POST"); if (r.changed) { await refreshPlan(); drawPlan(); toast("Redone."); } });
 
 const viewPlan = run(async () => { if (!state.cats) await loadCats(); await refreshPlan(); drawPlan(); });
+function switchMonth(n) {
+  state.month = addMonths(state.month, n);
+  $(".ptable")?.classList.add("loading");
+  state.anim = "swap"; viewPlan();
+}
 
 function drawPlan() {
   const p = state.plan, sel = state.selected;
@@ -162,9 +177,9 @@ function drawPlan() {
   const rtaCls = p.ready_to_assign < -0.004 ? " neg" : Math.abs(p.ready_to_assign) < 0.005 ? " zero" : "";
   const top = h("div", { class: "bar-top" },
     h("div", { style: "display:flex;align-items:center;gap:2px" },
-      h("button", { class: "ib", "aria-label": "Previous month", onclick: () => { state.month = addMonths(state.month, -1); viewPlan(); } }, icon("left")),
+      h("button", { class: "ib", "aria-label": "Previous month", onclick: () => switchMonth(-1) }, icon("left")),
       h("h1", { style: "min-width:92px;text-align:center" }, monthName(state.month)),
-      h("button", { class: "ib", "aria-label": "Next month", onclick: () => { state.month = addMonths(state.month, 1); viewPlan(); } }, icon("right"))),
+      h("button", { class: "ib", "aria-label": "Next month", onclick: () => switchMonth(1) }, icon("right"))),
     h("div", { style: "flex:1;display:flex;justify-content:center;min-width:0" },
       h("div", { class: "rta" + rtaCls },
         h("div", {}, h("div", { class: "v" }, money(p.ready_to_assign)), h("div", { class: "l" }, p.ready_to_assign < -0.004 ? "Assigned more than you have" : "Ready to Assign")),
@@ -178,10 +193,10 @@ function drawPlan() {
   const filters = h("div", { style: "display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 20px" },
     h("div", { class: "tabsrow" }, FILTERS.map(([k, l]) => {
       const n = k === "all" ? 0 : allCats().filter((c) => !c.hidden && ({ underfunded: c.needed > 0, overfunded: c.overfunded, available: c.available > 0, snoozed: c.snoozed }[k])).length;
-      return h("button", { class: "tabb" + (state.filter === k ? " on" : ""), onclick: () => { state.filter = k; drawPlan(); } }, l + (n && k !== "available" ? ` · ${n}` : ""));
+      return h("button", { class: "tabb" + (state.filter === k ? " on" : ""), onclick: () => { state.filter = k; state.anim = "swap"; drawPlan(); } }, l + (n && k !== "available" ? ` · ${n}` : ""));
     })),
     h("div", { style: "display:flex;gap:4px" },
-      p.uncategorized ? h("a", { class: "btn alert", href: "#tx", onclick: () => { state.tx.filter = "none"; } }, `${p.uncategorized} need a category`) : null,
+      p.uncategorized ? h("a", { class: "btn alert", href: "#review" }, `${p.uncategorized} to review`) : null,
       h("button", { class: "tabb desk-only", style: "color:var(--text2)", onclick: addGroupSheet }, "+ Group"),
       h("button", { class: "tabb desk-only", style: "color:var(--text2)", onclick: run(async () => {
         const any = p.groups.some((g) => !g.collapsed); await api("/api/groups/collapse", "POST", { collapsed: any }); await refreshPlan(); drawPlan();
@@ -204,20 +219,46 @@ function drawPlan() {
             onchange: (e) => { cats.forEach((c) => e.target.checked ? sel.add(c.id) : sel.delete(c.id)); drawPlan(); } })),
           h("span", { style: "display:flex;align-items:center;gap:8px;min-width:0" },
             h("button", { class: "chev" + (open ? "" : " closed"), "aria-expanded": String(open), "aria-label": `${open ? "Collapse" : "Expand"} ${g.name}`,
-              onclick: run(async () => { await api(`/api/groups/${g.id}`, "PATCH", { collapsed: open }); g.collapsed = open; drawPlan(); }) }, icon("down"), g.name),
+              onclick: run(async (e) => {
+                e.currentTarget.classList.toggle("closed");
+                if (open) { document.querySelectorAll(`.trow[data-g="${g.id}"]`).forEach((r) => r.classList.add("vanish")); await new Promise((r) => setTimeout(r, 140)); }
+                else state.justOpened = g.id;
+                g.collapsed = open; drawPlan();
+                api(`/api/groups/${g.id}`, "PATCH", { collapsed: open }).catch((err) => toast(err.message));
+              }) }, icon("down"), g.name),
             g.system ? null : h("button", { class: "tabb", style: "height:24px;padding:0 6px", "aria-label": `Edit ${g.name}`, onclick: () => groupSheet(g) }, "Edit")),
           h("span", { class: "c2" }, money(g.assigned)), h("span", { class: "c3" }, money(g.activity)), h("span", { class: "c4" }, money(g.available))),
-        open ? cats.map(planRow) : null,
+        open ? cats.map((c, i) => planRow(c, g.id, i)) : null,
       ];
     }),
     hiddenSection(),
     h("div", { class: "phone-only", style: "padding:16px" }, h("button", { class: "btn wide", onclick: addGroupSheet }, "+ Add category group")));
 
+  if (state.anim === "swap") table.classList.add("swap");
+  const panelKey = [...sel].sort().join(",") + "|" + state.month;
+  const panel = h("aside", { class: "panel" + (state.panelKey !== undefined && state.panelKey !== panelKey ? " swap" : ""), "aria-label": "Details" }, panelContent());
+  state.panelKey = panelKey;
   const view = $("#view");
+  const scroll = window.scrollY;
   view.replaceChildren(h("div", { class: "plan" },
-    h("div", { class: "main" }, top, filters, h("div", { style: "overflow-x:auto" }, table)),
-    h("aside", { class: "panel", "aria-label": "Details" }, panelContent())),
+    h("div", { class: "main" }, top, filters, h("div", { style: "overflow-x:auto" }, table)), panel),
     h("button", { class: "fab", "aria-label": "Add transaction", onclick: addTxSheet }, "+"));
+  window.scrollTo(0, scroll);
+  // settle animations: bars slide to their new width, Ready to Assign counts to its new value
+  requestAnimationFrame(() => requestAnimationFrame(() => view.querySelectorAll("[data-w]").forEach((el) => { el.style.width = el.dataset.w; })));
+  tweenNumber(view.querySelector(".rta .v"), state.prevRta, p.ready_to_assign);
+  state.prevRta = p.ready_to_assign; state.prev = state.next; state.next = {}; state.anim = null; state.justOpened = null;
+}
+
+function tweenNumber(el, from, to) {
+  if (!el || from == null || Math.abs(from - to) < 0.005 || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const t0 = performance.now(), dur = 380;
+  const step = (now) => {
+    const k = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - k, 3);
+    el.textContent = money(from + (to - from) * e);
+    if (k < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
 }
 
 function hiddenSection() {
@@ -228,13 +269,13 @@ function hiddenSection() {
     h("div", { class: "trow grp" }, h("span", { class: "ck" }),
       h("span", {}, h("button", { class: "chev" + (open ? "" : " closed"), "aria-expanded": String(open), onclick: () => { state.showHidden = !open; drawPlan(); } }, icon("down"), `Hidden (${hidden.length})`)),
       h("span", { class: "c2" }), h("span", { class: "c3" }), h("span", { class: "c4" }, money(hidden.reduce((a, c) => a + c.available, 0)))),
-    open ? hidden.map((c) => h("div", { class: "trow", style: "opacity:.7" }, h("span", { class: "ck" }),
+    open ? hidden.map((c, i) => h("div", { class: "trow appear", style: `opacity:.7;--i:${i}` }, h("span", { class: "ck" }),
       h("div", { class: "namecell" }, h("div", { class: "nm" }, c.name)), h("span", { class: "c2" }), h("span", { class: "c3" }),
       h("span", { class: "c4" }, h("button", { class: "btn", onclick: run(async (e) => { e.stopPropagation(); await api(`/api/categories/${c.id}`, "PATCH", { hidden: false }); await refreshPlan(); drawPlan(); toast(`${c.name} is back.`); }) }, "Unhide")))) : null,
   ];
 }
 
-function planRow(c) {
+function planRow(c, gid, idx = 0) {
   const sel = state.selected.has(c.id), t = c.target;
   let sub = null;
   if (c.status === "over") sub = h("div", { class: "sub over" }, "Overspent. Cover it from another category.");
@@ -243,7 +284,10 @@ function planRow(c) {
   else if (c.snoozed) sub = h("div", { class: "sub muted" }, "Target snoozed this month");
   else if (t && t.type === "by_date") sub = h("div", { class: "sub muted" }, `${money(c.available)} of ${money(t.amount)} by ${monthName(t.date.slice(0, 7))}`);
   const barColor = c.status === "over" ? "var(--over)" : c.needed > 0 || c.status === "credit" ? "var(--warn)" : "var(--pos)";
-  const bar = t ? h("div", { class: "prog" }, h("div", { style: `width:${Math.round(c.progress * 100)}%;background:${barColor}` })) : null;
+  const prev = state.prev?.[c.id];
+  const slide = (w, was) => ({ style: `width:${was ?? w}%`, "data-w": w + "%" });
+  const pw = Math.round(c.progress * 100);
+  const bar = t ? h("div", { class: "prog" }, h("div", { ...slide(pw, prev?.pw), style: `width:${prev?.pw ?? pw}%;background:${barColor}` })) : null;
   const amt = h("input", { class: "amt", value: c.assigned.toFixed(2), inputmode: "decimal", "aria-label": `${c.name} assigned`,
     onclick: (e) => e.stopPropagation(), onfocus: (e) => e.target.select(), onkeydown: (e) => { if (e.key === "Enter") e.target.blur(); if (e.key === "Escape") { e.target.value = c.assigned.toFixed(2); e.target.blur(); } },
     onchange: run(async (e) => { state.plan = await api(`/api/plan/${state.month}/${c.id}`, "PUT", { amount: evalMoney(e.target.value, c.assigned) }); drawPlan(); }) });
@@ -261,9 +305,12 @@ function planRow(c) {
   const fill = c.status === "over" ? "var(--over)" : c.status === "credit" || c.needed > 0 ? "var(--warn)" : c.available > 0 ? "var(--pos)" : "transparent";
   const spentPct = c.available > 0 && pool ? Math.round(spent / pool * 100) : 0;
   const meta = h("div", { class: "pmeta phone-only" },
-    h("div", { class: "pbar", style: `background:${c.available > 0 || c.available < 0 ? fill : "#26231F"}` }, spentPct ? h("div", { style: `width:${spentPct}%` }) : null),
+    h("div", { class: "pbar", style: `background:${c.available > 0 || c.available < 0 ? fill : "#26231F"}` }, h("div", slide(spentPct, prev?.sp))),
     h("div", { class: "pcap " + capCls }, cap));
-  return h("div", { class: "trow" + (sel ? " sel" : ""), onclick: (e) => {
+  const changed = prev && Math.abs(prev.av - c.available) > 0.004;
+  (state.next ||= {})[c.id] = { pw, sp: spentPct, av: c.available };
+  const appear = state.justOpened === gid;
+  return h("div", { class: "trow" + (sel ? " sel" : "") + (appear ? " appear" : ""), "data-g": gid, style: appear ? `--i:${idx}` : null, onclick: (e) => {
       if (!isDesk()) return categorySheet(c.id);
       if (e.shiftKey || e.ctrlKey || e.metaKey) { sel.has(c.id) ? state.selected.delete(c.id) : state.selected.add(c.id); }
       else { const only = state.selected.size === 1 && sel; state.selected.clear(); if (!only) state.selected.add(c.id); }
@@ -273,7 +320,7 @@ function planRow(c) {
       onchange: (e) => { e.target.checked ? state.selected.add(c.id) : state.selected.delete(c.id); drawPlan(); } })),
     h("div", { class: "namecell", style: "min-width:0;padding-right:16px" }, h("div", { class: "nm" }, c.name), sub, bar),
     amt, h("span", { class: "c3" }, money(c.activity)),
-    h("span", { class: "c4" }, h("span", { class: `pill ${c.status}` }, money(c.available))), meta);
+    h("span", { class: "c4" }, h("span", { class: `pill ${c.status}` + (changed ? " bump" : "") }, money(c.available))), meta);
 }
 // "150+25", "300/2" or "+10" (adds to the current amount) in the assigned box. A tiny parser: no eval.
 function evalMoney(text, current) {
@@ -433,23 +480,24 @@ function dayLabel(d) {
 }
 const RANGES = { month: "This month", "30": "Last 30 days", year: "This year", all: "All time" };
 
-const viewTx = run(async () => {
+const viewTx = run(async (rowsOnly = false) => {
   if (!state.cats) await loadCats();
   const f = state.tx, p = new URLSearchParams({ limit: 1000 });
-  if (f.range === "month") p.set("month", todayMonth());
+  if (f.filter === "review") p.set("days", 3650);
+  else if (f.range === "month") p.set("month", todayMonth());
   else p.set("days", f.range === "30" ? 30 : f.range === "year" ? Math.ceil((Date.now() - new Date(new Date().getFullYear(), 0, 1)) / 864e5) + 1 : 3650);
-  if (f.filter === "none") p.set("uncategorized", "true");
+  if (f.filter === "review") p.set("review", "true");
   else if (f.filter.startsWith("cat:")) p.set("category_id", f.filter.slice(4));
   else if (f.filter.startsWith("acct:")) p.set("account_id", f.filter.slice(5));
   if (f.q) p.set("q", f.q);
-  const [rows, accounts, unc] = await Promise.all([api("/api/transactions?" + p), api("/api/accounts"), api("/api/transactions?uncategorized=true&days=3650&limit=500")]);
+  const [rows, accounts, unc] = await Promise.all([api("/api/transactions?" + p), api("/api/accounts"), api("/api/transactions?review=true&days=3650&limit=500")]);
   state.accounts = accounts; renderSide();
   const acct = f.filter.startsWith("acct:") ? accounts.find((a) => a.id === f.filter.slice(5)) : null;
   const catName = f.filter.startsWith("cat:") ? (state.cats.categories.find((c) => "cat:" + c.id === f.filter) || {}).name : null;
   const cash = accounts.filter((a) => a.type !== "credit").reduce((a, x) => a + x.balance, 0), credit = accounts.filter((a) => a.type === "credit").reduce((a, x) => a + x.balance, 0);
   const search = h("input", { type: "search", placeholder: "Search payee, memo", value: f.q, "aria-label": "Search", style: "border:0;outline:0;background:transparent;flex:1;min-width:0" });
-  let timer; search.oninput = () => { clearTimeout(timer); timer = setTimeout(() => { f.q = search.value.trim(); viewTx().then(() => { const el = $("#view input[type=search]"); el.focus(); el.setSelectionRange(99, 99); }); }, 300); };
-  const title = acct ? (acct.last_four ? `${acct.name} ··${acct.last_four}` : acct.name) : catName || (f.filter === "none" ? "Need a category" : "All transactions");
+  let timer; search.oninput = () => { clearTimeout(timer); timer = setTimeout(() => { f.q = search.value.trim(); viewTx(true); }, 250); };
+  const title = acct ? (acct.last_four ? `${acct.name} ··${acct.last_four}` : acct.name) : catName || (f.filter === "review" ? "To review" : "All transactions");
 
   const header = h("div", { class: "bar-top", style: "align-items:flex-end;justify-content:space-between" },
     h("div", {}, h("h1", {}, title),
@@ -460,10 +508,14 @@ const viewTx = run(async () => {
       h("label", { class: "btn", style: "width:210px;cursor:text" }, h("span", { class: "sr" }, "Search"), search),
       h("select", { class: "field", style: "width:auto;height:32px;font-size:13px", "aria-label": "Date range", onchange: (e) => { f.range = e.target.value; viewTx(); } },
         Object.entries(RANGES).map(([k, l]) => h("option", { value: k, selected: f.range === k }, l))),
-      unc.length ? h("button", { class: "btn alert", onclick: () => { f.filter = f.filter === "none" ? "all" : "none"; viewTx(); } }, f.filter === "none" ? "Show all" : `${unc.length} need a category`) : null,
-      f.filter !== "all" && f.filter !== "none" ? h("button", { class: "btn", onclick: () => { f.filter = "all"; viewTx(); } }, "Clear filter ✕") : null,
-      h("button", { class: "btn", onclick: run(async (e) => { e.target.disabled = true; const r = await api("/api/sync", "POST"); e.target.disabled = false;
-        toast(Object.values(r).some((v) => typeof v === "string") ? "Some banks need reconnecting (see Accounts)." : "Up to date."); viewTx(); }) }, "Sync"),
+      unc.length ? h("button", { class: "btn alert", onclick: () => { f.filter = f.filter === "review" ? "all" : "review"; viewTx(); } }, f.filter === "review" ? "Show all" : `${unc.length} to review`) : null,
+      f.filter !== "all" && f.filter !== "review" ? h("button", { class: "btn", onclick: () => { f.filter = "all"; viewTx(); } }, "Clear filter ✕") : null,
+      h("button", { class: "btn", onclick: run(async (e) => {
+        const b = e.currentTarget; b.disabled = true; b.classList.add("spin"); b.lastChild.textContent = "Syncing…";
+        try { const r = await api("/api/sync", "POST");
+          toast(Object.values(r).some((v) => typeof v === "string") ? "Some banks need reconnecting (see Accounts)." : "Up to date."); }
+        finally { b.disabled = false; b.classList.remove("spin"); b.lastChild.textContent = "Sync"; }
+        viewTx(true); }) }, icon("sync"), h("span", {}, "Sync")),
       h("button", { class: "btn primary desk-only", onclick: addTxSheet }, "+ Add transaction")));
 
   // desktop ledger
@@ -471,10 +523,10 @@ const viewTx = run(async () => {
     h("div", { class: "tx head" }, h("span", {}), h("span", {}, "Date"), h("span", {}, "Account"), h("span", {}, "Payee"), h("span", {}, "Category"), h("span", {}, "Memo"),
       h("span", { class: "r" }, "Outflow"), h("span", { class: "r" }, "Inflow"), h("span", {})),
     rows.map((t) => h("div", { class: "tx" + (f.sel.has(t.id) ? " sel" : "") },
-      h("span", { class: "ck" }, h("input", { type: "checkbox", class: "cb", checked: f.sel.has(t.id), "aria-label": "Select", onchange: (e) => { e.target.checked ? f.sel.add(t.id) : f.sel.delete(t.id); viewTx(); } })),
+      h("span", { class: "ck" }, h("input", { type: "checkbox", class: "cb", checked: f.sel.has(t.id), "aria-label": "Select", onchange: (e) => { e.target.checked ? f.sel.add(t.id) : f.sel.delete(t.id); viewTx(true); } })),
       h("span", { class: "muted" }, shortDate(t.date)), h("span", { style: "color:var(--text2)" }, t.last_four ? `${t.account} ··${t.last_four}` : t.account),
       h("span", { style: "font-weight:500" }, titleCase(t.merchant)),
-      h("span", {}, h("button", { class: "tag" + (t.category_id ? "" : " none"), onclick: () => pickerSheet(t) }, t.category || "Needs a category")),
+      h("span", {}, tagFor(t)),
       h("span", {}, h("input", { class: "memo", value: t.memo || "", placeholder: "", "aria-label": "Memo", onchange: run(async (e) => { await api(`/api/transactions/${encodeURIComponent(t.id)}`, "PATCH", { memo: e.target.value }); }) })),
       h("span", { class: "r" }, t.amount < 0 ? money(-t.amount) : ""), h("span", { class: "r pos" }, t.amount > 0 ? money(t.amount) : ""),
       h("span", { title: t.status === "pending" ? "Pending" : "Cleared", style: `text-align:center;color:${t.status === "pending" ? "var(--warn)" : "#4A4540"}` }, t.status === "pending" ? "◔" : "✓"))),
@@ -494,13 +546,22 @@ const viewTx = run(async () => {
     list.append(h("div", { class: "ptx" },
       h("div", { class: "av" }, t.merchant.replace(/[^A-Z0-9]/gi, "").slice(0, 1) || "?"),
       h("div", { style: "flex:1;min-width:0" }, h("div", { class: "m" }, titleCase(t.merchant), t.status === "pending" ? h("span", { class: "badge" }, "Pending") : null),
-        h("button", { class: "tag" + (t.category_id ? "" : " none"), style: "margin-top:4px", onclick: () => pickerSheet(t) }, t.category || "Choose category")),
+        h("div", { style: "margin-top:4px" }, tagFor(t))),
       h("div", { class: "num", style: `font-weight:600;${t.amount > 0 ? "color:var(--pos)" : ""}` }, (t.amount > 0 ? "+" : "") + money(t.amount))));
   }
   if (!rows.length) list.append(h("p", { class: "muted", style: "padding:16px" }, "Nothing here."));
 
-  $("#view").replaceChildren(header, ledger, list, h("button", { class: "fab", "aria-label": "Add transaction", onclick: addTxSheet }, "+"));
+  const body = $("#txbody");
+  if (rowsOnly && body) { body.replaceChildren(ledger, list); body.classList.remove("swap"); void body.offsetWidth; body.classList.add("swap"); return; }
+  $("#view").replaceChildren(header, h("div", { id: "txbody" }, ledger, list), h("button", { class: "fab", "aria-label": "Add transaction", onclick: addTxSheet }, "+"));
 });
+
+const unsure = (t) => !!t.review;
+function tagFor(t) {
+  if (!t.category_id) return h("button", { class: "tag none", onclick: () => pickerSheet(t) }, "Needs a category");
+  return h("button", { class: "tag" + (unsure(t) ? " guess" : ""), title: unsure(t) ? "Best guess. Tap to confirm or change." : null, onclick: () => pickerSheet(t) },
+    t.category + (unsure(t) ? " ?" : ""));
+}
 
 function pickerSheet(t, many = null) {
   const { groups, categories } = state.cats;
@@ -510,7 +571,7 @@ function pickerSheet(t, many = null) {
   const pick = (c) => run(async () => {
     const all = !many && always.getAttribute("aria-checked") === "true";
     for (const x of items) await api(`/api/transactions/${encodeURIComponent(x.id)}`, "PATCH", { category_id: c.id, apply_to_merchant: all });
-    closeSheet(); state.tx.sel.clear(); viewTx(); toast(all ? `All ${titleCase(t.merchant)} charges now go to ${c.name}.` : `Moved to ${c.name}.`);
+    closeSheet(); state.tx.sel.clear(); viewTx(true); toast(all ? `All ${titleCase(t.merchant)} charges now go to ${c.name}.` : `Moved to ${c.name}.`);
   });
   const opt = (c) => h("button", { class: "opt" + (t && c.id === t.category_id ? " on" : ""), "data-name": c.name.toLowerCase(), onclick: pick(c) },
     h("span", {}, c.name), t && c.id === t.category_id ? h("span", { "aria-hidden": "true" }, "✓") : null);
@@ -523,6 +584,9 @@ function pickerSheet(t, many = null) {
     list.querySelectorAll(".optsec").forEach((sec) => sec.classList.toggle("hidden", !sec.querySelector(".opt:not(.hidden)")));
   } });
   openSheet(sheetHead(many ? `Categorize ${many.length} transactions` : titleCase(t.merchant), many ? null : `${shortDate(t.date)} · ${money(t.amount)} · ${t.account}`),
+    !many && unsure(t) && t.category_id ? h("button", { class: "btn primary wide", onclick: run(async () => {
+      await api(`/api/transactions/${encodeURIComponent(t.id)}/confirm`, "POST"); closeSheet(); viewTx(true); toast(`Kept in ${t.category}.`);
+    }) }, `Looks right: ${t.category}`) : null,
     search, list,
     many ? null : h("div", { class: "li", style: "border-top:0" }, h("span", {}, `Always use for ${titleCase(t.merchant)}`), always),
     !many && !isDesk() ? h("input", { class: "field", placeholder: "Memo (optional)", value: t.memo || "", "aria-label": "Memo",
@@ -594,7 +658,7 @@ const fact = (big, text) => h("div", { class: "fact" }, h("b", { class: "num" },
 function donut(items, total, ramp) {
   const C = 2 * Math.PI * 15.9; let off = 0;
   const arcs = items.map((it, i) => { const len = total ? it.total / total * C : 0; const a = s("circle", { cx: 21, cy: 21, r: 15.9, fill: "none", stroke: ramp[i], "stroke-width": 5,
-    "stroke-dasharray": `${Math.max(0, len - 0.4)} ${C}`, "stroke-dashoffset": -off }); off += len; return a; });
+    "stroke-dasharray": `${Math.max(0, len - 0.4)} ${C}`, "stroke-dashoffset": -off, class: "arc", style: `animation-delay:${i * 90}ms` }); off += len; return a; });
   return h("div", { style: "position:relative;width:150px;height:150px;margin:12px auto" },
     s("svg", { viewBox: "0 0 42 42", width: 150, height: 150, style: "transform:rotate(-90deg)", role: "img", "aria-label": "Spending by category" },
       s("circle", { cx: 21, cy: 21, r: 15.9, fill: "none", stroke: "#26231F", "stroke-width": 5 }), arcs),
@@ -602,23 +666,23 @@ function donut(items, total, ramp) {
 }
 function inOutChart(rows, acc) {
   const max = Math.max(1, ...rows.flatMap((r) => [r.in, r.out]));
-  return [h("div", { class: "cols" }, rows.map((r) => h("div", { class: "pair", title: `${monthName(r.month)}: in ${money(r.in)}, out ${money(r.out)}` },
-      h("span", { class: "b", style: `height:${r.in / max * 100}%;background:var(--text2)` }), h("span", { class: "b", style: `height:${r.out / max * 100}%;background:${acc}` })))),
+  return [h("div", { class: "cols" }, rows.map((r, i) => h("div", { class: "pair", title: `${monthName(r.month)}: in ${money(r.in)}, out ${money(r.out)}` },
+      h("span", { class: "b", style: `height:${r.in / max * 100}%;background:var(--text2);--i:${i}` }), h("span", { class: "b", style: `height:${r.out / max * 100}%;background:${acc};--i:${i}` })))),
     h("div", { class: "xl" }, rows.map((r) => h("span", {}, monthName(r.month, "mon"))))];
 }
 function weekdayChart(vals, acc) {
   const max = Math.max(1, ...vals), top = vals.indexOf(Math.max(...vals));
   return [h("div", { class: "cols", style: "height:150px" }, vals.map((v, i) => h("div", { title: `${money(v)} on an average day` },
-      h("span", { class: "val", style: i === top ? "color:var(--accent-text)" : "" }, "$" + Math.round(v)),
-      h("span", { class: "b", style: `height:${v / max * 82}%;background:${i === top ? acc : "#3A3633"}` })))),
+      h("span", { class: "val", style: (i === top ? "color:var(--accent-text);" : "") + `--i:${i}` }, "$" + Math.round(v)),
+      h("span", { class: "b", style: `height:${v / max * 82}%;background:${i === top ? acc : "#3A3633"};--i:${i}` })))),
     h("div", { class: "xl" }, ["M", "T", "W", "T", "F", "S", "S"].map((d) => h("span", {}, d)))];
 }
 function netWorthBars(series) {
   if (!series.length) return h("p", { class: "muted small" }, "Link an account to see this.");
   const vals = series.map((p) => p.value), max = Math.max(1, ...vals.map(Math.abs));
   return [h("div", { class: "cols", style: "height:150px" }, series.map((p, i) => h("div", { title: `${monthName(p.month)}: ${money(p.value)}` },
-      h("span", { class: "val", style: `color:${p.value < 0 ? "var(--over)" : "var(--pos)"}` }, i % 3 === 2 || i === series.length - 1 ? kfmt(p.value) : ""),
-      h("span", { class: "b", style: `height:${Math.abs(p.value) / max * 80}%;background:${p.value < 0 ? "var(--over-bg)" : i === series.length - 1 ? "var(--pos)" : "var(--pos-border)"}` })))),
+      h("span", { class: "val", style: `color:${p.value < 0 ? "var(--over)" : "var(--pos)"};--i:${i}` }, i % 3 === 2 || i === series.length - 1 ? kfmt(p.value) : ""),
+      h("span", { class: "b", style: `height:${Math.abs(p.value) / max * 80}%;background:${p.value < 0 ? "var(--over-bg)" : i === series.length - 1 ? "var(--pos)" : "var(--pos-border)"};--i:${i}` })))),
     h("div", { class: "xl" }, series.map((p) => h("span", {}, monthName(p.month, "mon").slice(0, 1))))];
 }
 function heatmap(daily, start) {
@@ -672,6 +736,15 @@ const viewSettings = run(async () => {
               await api(`/api/items/${encodeURIComponent(it.id)}`, "DELETE"); viewSettings();
             }) }, "Remove")))),
         h("button", { class: "btn primary wide", style: "margin-top:12px", onclick: () => openPlaid() }, "+ Link a bank")),
+      h("section", { class: "card" }, h("div", { class: "sec" }, "Notifications"),
+        h("label", { class: "lbl", style: "text-transform:none;letter-spacing:0;font-size:13px;color:var(--text2)" }, "Tell me about"),
+        h("select", { class: "field", onchange: (e) => save({ notify: e.target.value }) },
+          [["unsure", "New charges I need to check"], ["all", "Every new charge"], ["off", "Nothing"]].map(([v, l]) => h("option", { value: v, selected: (cfg.notify || "unsure") === v }, l))),
+        h("label", { class: "lbl", style: "text-transform:none;letter-spacing:0;font-size:13px;color:var(--text2);margin-top:12px" }, "Check the bank every"),
+        h("select", { class: "field", onchange: (e) => save({ sync_hours: +e.target.value }) },
+          [[1, "Hour"], [3, "3 hours"], [6, "6 hours"], [12, "12 hours"]].map(([v, l]) => h("option", { value: v, selected: (cfg.sync_hours || 6) === v }, l))),
+        h("button", { class: "btn wide", style: "margin-top:12px", onclick: run(async () => { const r = await api("/api/notify/test", "POST"); toast(r.detail); }) }, "Send a test notification"),
+        h("p", { class: "small muted", style: "margin:10px 0 0" }, "Notifications come from your phone (Termux:API). Banks usually post new charges a few times a day, so checking every hour catches them soonest.")),
       h("section", { class: "card" }, h("div", { class: "sec" }, "Accent color"),
         h("div", { class: "swatches" }, Object.entries(ACCENTS).map(([k, a]) => h("button", { class: "sw" + ((cfg.accent || "ember") === k ? " on" : ""), "aria-label": a[0], style: `background:${a[1]}`, onclick: () => save({ accent: k }) }))),
         h("div", { class: "sec", style: "margin-top:18px" }, "Money-left color"),

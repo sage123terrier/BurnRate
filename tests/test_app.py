@@ -384,3 +384,47 @@ def test_notes_collapse_and_nickname(env):
     client.patch("/api/accounts/card1", headers=H, json={"name": "Daily card"})
     acc = next(a for a in client.get("/api/accounts").json() if a["id"] == "card1")
     assert acc["name"] == "Daily card" and acc["balance"] == -30
+
+
+def test_notifications_for_new_unsure_transactions(env, monkeypatch):
+    from app import notify
+    from tests.fake_plaid import _tx
+    sent = []
+    monkeypatch.setattr(notify, "available", lambda: True)
+    monkeypatch.setattr(notify, "_send", lambda nid, title, body: sent.append((title, body)) or True)
+    client, state, _ = env
+    login(client)
+    link(client)
+    assert sent == []                                   # a year of history on first link: silence
+    weird = _tx(50, 0, "ZXQ HOLDINGS 8812", 42.0)        # nothing matches: unsure
+    tacos = _tx(51, 0, "CHIPOTLE 99", 11.0, "FOOD_AND_DRINK", "FOOD_AND_DRINK_FAST_FOOD", "Chipotle")
+    tacos["personal_finance_category"]["confidence_level"] = "VERY_HIGH"
+    state["added"] = [weird, tacos]
+    client.post("/api/sync", headers=H)
+    assert len(sent) == 1 and "Zxq Holdings" in sent[0][0]        # default: only the unsure one
+    review = client.get("/api/transactions?review=true&days=30").json()
+    assert [t["id"] for t in review] == ["txn_50"]
+    client.post("/api/sync", headers=H)
+    assert len(sent) == 1                                          # never notified twice
+    # categorizing clears it from review
+    ids = cat_ids(client)
+    client.patch("/api/transactions/txn_50", headers=H, json={"category_id": ids["Shopping"]})
+    assert client.get("/api/transactions?review=true&days=30").json() == []
+    # "all" mode tells you about everything new; "off" about nothing
+    client.put("/api/settings", headers=H, json={"notify": "all"})
+    state["added"] = [_tx(52, 0, "KROGER #1", 20.0, "FOOD_AND_DRINK", "FOOD_AND_DRINK_GROCERIES", "Kroger")]
+    client.post("/api/sync", headers=H)
+    assert len(sent) == 2 and "Filed under Groceries" in sent[1][1]
+    client.put("/api/settings", headers=H, json={"notify": "off"})
+    state["added"] = [_tx(53, 0, "ZZZ MYSTERY", 5.0)]
+    client.post("/api/sync", headers=H)
+    assert len(sent) == 2
+    assert client.put("/api/settings", headers=H, json={"notify": "loud"}).status_code == 400
+
+
+def test_low_confidence_guess_needs_review():
+    from app.categorize import guess
+    assert guess("SOME CAFE", "FOOD_AND_DRINK", None, "LOW") == ("dining", True)
+    assert guess("SOME CAFE", "FOOD_AND_DRINK", None, "HIGH") == ("dining", False)
+    assert guess("ASDF LLC") == ("other", True)
+    assert guess("PAYMENT THANK YOU") == ("transfer", False)

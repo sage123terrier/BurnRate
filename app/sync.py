@@ -3,7 +3,7 @@ import logging
 import sqlite3
 from datetime import datetime, timezone
 
-from .categorize import auto_key, clean_merchant
+from .categorize import clean_merchant, guess
 from .plaid import PlaidClient, PlaidError
 from .security import TokenVault
 
@@ -35,20 +35,21 @@ def save_item(conn: sqlite3.Connection, vault: TokenVault, item_id: str, institu
     conn.commit()
 
 
-def _upsert_tx(conn: sqlite3.Connection, t: dict) -> None:
+def _upsert_tx(conn: sqlite3.Connection, t: dict, notify_new: bool) -> None:
     pfc = t.get("personal_finance_category") or {}
     description = t.get("original_description") or t.get("name") or t.get("merchant_name") or ""
+    key, unsure = guess(description, pfc.get("primary"), pfc.get("detailed"), pfc.get("confidence_level"))
     conn.execute(
         """INSERT INTO transactions (id, account_id, date, description, merchant, amount, status,
-                                     bank_category, auto_key)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                     bank_category, auto_key, needs_review, notified, first_seen)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
            ON CONFLICT(id) DO UPDATE SET date=excluded.date, description=excluded.description,
                merchant=excluded.merchant, amount=excluded.amount, status=excluded.status,
                bank_category=excluded.bank_category, auto_key=excluded.auto_key""",
         (t["transaction_id"], t["account_id"], t["date"], description,
          clean_merchant(description, t.get("merchant_name")), normalize_amount(t["amount"]),
          "pending" if t.get("pending") else "posted", pfc.get("detailed") or pfc.get("primary"),
-         auto_key(description, pfc.get("primary"), pfc.get("detailed"))),
+         key, int(unsure), 0 if notify_new else 1),
     )
 
 
@@ -71,8 +72,10 @@ def sync_item(conn: sqlite3.Connection, vault: TokenVault, client: PlaidClient, 
             if acct.get("type") == "credit":
                 ensure_card_category(conn, acct["account_id"], acct.get("name") or "Credit card", acct.get("mask"))
         added, modified, removed, cursor = client.sync_transactions(token, row["cursor"])
+        # the first pull after linking brings in a year of history: never notify for that
+        first_pull = row["cursor"] is None
         for t in added + modified:
-            _upsert_tx(conn, t)
+            _upsert_tx(conn, t, notify_new=not first_pull)
         for r in removed:  # e.g. a pending charge that has now posted under a new id
             conn.execute("DELETE FROM transactions WHERE id = ?", (r["transaction_id"],))
         conn.execute(

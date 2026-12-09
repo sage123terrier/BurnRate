@@ -73,6 +73,8 @@ Your phone is always on, so it makes a good home for BurnRate. Your laptop then 
 
 Only this phone and your Tailscale devices can connect (anyone else on the same Wi-Fi gets refused).
 
+**Notifications:** install **Termux:API** from F-Droid, open it once, then in Termux run `pkg install termux-api`. Allow notifications for Termux:API in Android settings. In BurnRate → Accounts & settings → Notifications, pick what to hear about and tap **Send a test notification**.
+
 ### 3. Use it on your phone (laptop as the server)
 
 1. Install [Tailscale](https://tailscale.com/download) on your computer and phone, and sign in to the same account on both.

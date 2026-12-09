@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import budget
+from . import budget, notify
 from . import db as dbmod
 from .budget import r2
 from .config import ROOT, Settings, load_settings
@@ -130,15 +130,28 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     sync_lock = asyncio.Lock()
     background: set[asyncio.Task] = set()
 
+    def setting(key, default):
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
     async def run_sync(item_id: str | None = None):
         async with sync_lock:
             if item_id:
-                return await asyncio.to_thread(sync_item, conn, vault, client, item_id)
-            return await asyncio.to_thread(sync_all, conn, vault, client)
+                result = await asyncio.to_thread(sync_item, conn, vault, client, item_id)
+            else:
+                result = await asyncio.to_thread(sync_all, conn, vault, client)
+            await asyncio.to_thread(notify.run, conn, setting("notify", "unsure"))
+            return result
 
     async def periodic_sync():
+        # checks once a minute so a changed "sync every" setting applies without a restart
+        last = asyncio.get_running_loop().time()
         while True:
-            await asyncio.sleep(settings.sync_interval_hours * 3600)
+            await asyncio.sleep(60)
+            hours = float(setting("sync_hours", settings.sync_interval_hours) or settings.sync_interval_hours)
+            if asyncio.get_running_loop().time() - last < hours * 3600:
+                continue
+            last = asyncio.get_running_loop().time()
             try:
                 log.info("Scheduled sync: %s", await run_sync())
             except Exception:  # keep the loop alive no matter what
@@ -429,10 +442,11 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
 
     # ---------- transactions ----------
     @app.get("/api/transactions", dependencies=auth)
-    def list_transactions(days: int = 90, category_id: int | None = None, uncategorized: bool = False,
+    def list_transactions(days: int = 90, category_id: int | None = None, uncategorized: bool = False, review: bool = False,
                           account_id: str | None = None, q: str | None = None, month: str | None = None,
                           limit: int = 400):
         sql = (f"SELECT t.id, t.date, t.description, t.merchant, t.amount, t.status, t.memo, t.manual, "
+               f"({budget.EFFECTIVE} IS NULL OR (t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL)) AS review, "
                f"{budget.EFFECTIVE} AS category_id, c.name AS category, c.kind, t.category_id IS NOT NULL AS edited, "
                f"COALESCE(a.nickname, a.name) AS account, a.last_four, a.type AS account_type FROM {budget.TX_JOIN} JOIN accounts a ON a.id = t.account_id "
                f"LEFT JOIN categories c ON c.id = {budget.EFFECTIVE} WHERE 1=1")
@@ -445,6 +459,8 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
             params.append((date.today() - timedelta(days=max(1, min(days, 3650)))).isoformat())
         if uncategorized:
             sql += f" AND {budget.EFFECTIVE} IS NULL"
+        if review:
+            sql += f" AND ({budget.EFFECTIVE} IS NULL OR (t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL))"
         if category_id:
             sql += f" AND {budget.EFFECTIVE} = ?"
             params.append(category_id)
@@ -457,6 +473,13 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         sql += " ORDER BY t.date DESC, t.id LIMIT ?"
         params.append(max(1, min(limit, 5000)))
         return [dict(r) for r in conn.execute(sql, params)]
+
+    @app.post("/api/transactions/{tx_id}/confirm", dependencies=auth)
+    def confirm_transaction(tx_id: str):
+        """The guess was right: stop asking about it."""
+        conn.execute("UPDATE transactions SET needs_review = 0 WHERE id = ?", (tx_id,))
+        conn.commit()
+        return {"ok": True}
 
     @app.patch("/api/transactions/{tx_id}", dependencies=auth)
     def edit_transaction(tx_id: str, body: TxEditBody):
@@ -472,9 +495,9 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
             if body.apply_to_merchant:
                 conn.execute("INSERT INTO merchant_rules VALUES (?, ?) ON CONFLICT(merchant) DO UPDATE SET category_id = excluded.category_id",
                              (row["merchant"], body.category_id))
-                conn.execute("UPDATE transactions SET category_id = NULL WHERE merchant = ?", (row["merchant"],))
+                conn.execute("UPDATE transactions SET category_id = NULL, needs_review = 0 WHERE merchant = ?", (row["merchant"],))
             else:
-                conn.execute("UPDATE transactions SET category_id = ? WHERE id = ?", (body.category_id, tx_id))
+                conn.execute("UPDATE transactions SET category_id = ?, needs_review = 0 WHERE id = ?", (body.category_id, tx_id))
         conn.commit()
         return {"ok": True}
 
@@ -498,6 +521,10 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     def get_reports(span: str = "year"):
         return budget.reports(conn, span if span in ("month", "year", "all") else "year")
 
+    @app.post("/api/notify/test", dependencies=auth)
+    def notify_test():
+        return notify.test()
+
     @app.get("/api/accounts", dependencies=auth)
     def accounts():
         return [dict(r) for r in conn.execute(
@@ -512,7 +539,9 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
 
     @app.put("/api/settings", dependencies=auth)
     def put_settings(body: dict):
-        for key in ("accent", "positive", "glow", "bars"):
+        if body.get("notify") not in (None, "unsure", "all", "off") or body.get("sync_hours") not in (None, 1, 3, 6, 12):
+            raise HTTPException(400, "Bad setting")
+        for key in ("accent", "positive", "glow", "bars", "notify", "sync_hours"):
             if key in body:
                 conn.execute("INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                              (key, json.dumps(body[key])))

@@ -43,6 +43,8 @@ MIGRATIONS = {
     "categories": [("note", "TEXT"), ("snoozed", "TEXT"), ("account_id", "TEXT")],
     "groups": [("collapsed", "INTEGER NOT NULL DEFAULT 0"), ("system", "INTEGER NOT NULL DEFAULT 0")],
     "accounts": [("nickname", "TEXT")],
+    "transactions": [("needs_review", "INTEGER NOT NULL DEFAULT 0"), ("notified", "INTEGER NOT NULL DEFAULT 1"),
+                     ("first_seen", "TEXT")],
 }
 
 

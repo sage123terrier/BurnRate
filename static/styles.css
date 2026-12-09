@@ -175,6 +175,7 @@ input.amt { justify-self: end; width: 104px; height: 28px; text-align: right; bo
   border: 1px solid transparent; background: #1C1A18; color: #E7E2DC; font-size: 13px; text-align: left; }
 .tag:hover { border-color: var(--line3); }
 .tag.none { background: #1F140E; color: #FDBA74; border: 1px dashed #7C2D12; }
+.tag.guess { border: 1px dashed #7A5A12; color: var(--warn); }
 .memo { border: 1px solid transparent; background: transparent; border-radius: 6px; padding: 2px 6px; width: 100%; color: var(--muted); }
 .memo:hover { border-color: var(--line2); } .memo:focus { border-color: var(--accent); outline: 0; color: var(--text); background: var(--raise); }
 .ptx { display: flex; align-items: center; gap: 12px; padding: 11px 16px; border-bottom: 1px solid var(--line); }
@@ -239,3 +240,39 @@ button, .btn, .tabb { transition: transform .08s ease, background .15s; }
 .login-card input { width: 100%; height: 42px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line2); background: var(--raise); }
 .login-card button { height: 42px; border-radius: 10px; border: 0; background: var(--accent-btn); color: #fff; font-weight: 600; }
 .error { color: var(--over); margin: 0; }
+
+/* ---------- motion ---------- */
+:root { --ease: cubic-bezier(.2, .8, .2, 1); }
+#sheet { background: rgba(0,0,0,0); transition: background .22s ease; }
+#sheet.show { background: rgba(0,0,0,.6); }
+#sheet .sheetp { transform: translateY(100%); transition: transform .3s var(--ease); }
+#sheet.show .sheetp { transform: none; }
+@media (min-width: 1000px) {
+  #sheet .sheetp { transform: translateY(14px) scale(.98); opacity: 0; transition: transform .22s var(--ease), opacity .18s ease; }
+  #sheet.show .sheetp { transform: none; opacity: 1; }
+}
+#toast { transition: opacity .2s ease, transform .28s var(--ease); }
+#toast.out { opacity: 0; transform: translate(-50%, 14px); pointer-events: none; }
+.trow, .tx, .opt, .nav, .acc, .agroup, .line { transition: background .14s ease; }
+.appear { animation: appear .24s var(--ease) both; animation-delay: calc(var(--i, 0) * 16ms); }
+@keyframes appear { from { opacity: 0; transform: translateY(-5px); } }
+.vanish { animation: vanish .15s ease forwards; }
+@keyframes vanish { to { opacity: 0; transform: translateY(-5px); } }
+.swap, .panel.swap > * { animation: swap .22s var(--ease) both; }
+@keyframes swap { from { opacity: 0; transform: translateY(5px); } }
+.loading { opacity: .4; transition: opacity .15s ease; pointer-events: none; }
+.bump { animation: bump .55s var(--ease); }
+@keyframes bump { 30% { transform: scale(1.12); box-shadow: 0 0 0 3px rgba(var(--accent-rgb), .35); } }
+.prog > div, .pbar > div { transition: width .45s var(--ease); }
+.pbar { transition: background .3s ease; }
+.spin svg { animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.cols span.b { transform-origin: bottom; animation: grow .55s var(--ease) both; animation-delay: calc(var(--i, 0) * 28ms); }
+@keyframes grow { from { transform: scaleY(0); } }
+.cols .val { animation: swap .3s ease both; animation-delay: calc(var(--i, 0) * 28ms + .2s); }
+.arc { animation: draw .7s var(--ease) both; }
+@keyframes draw { from { stroke-dasharray: 0 100; } }
+.heat { animation: swap .35s ease both; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .001ms !important; animation-delay: 0ms !important; transition-duration: .001ms !important; }
+}

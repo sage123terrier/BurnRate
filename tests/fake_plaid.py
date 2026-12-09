@@ -68,7 +68,7 @@ def make_transport(state: dict | None = None, page_size: int = 4) -> httpx.MockT
                 return err("TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION", "TRANSACTIONS_ERROR")
             if cursor == "done":  # incremental sync after initial pull
                 removed = [{"transaction_id": t, "account_id": "acc_card"} for t in state.pop("removed_ids", [])]
-                return httpx.Response(200, json={"added": [], "modified": [], "removed": removed,
+                return httpx.Response(200, json={"added": state.pop("added", []), "modified": [], "removed": removed,
                                                  "next_cursor": "done", "has_more": False})
             start = int(cursor or 0)
             page = TRANSACTIONS[start:start + page_size]

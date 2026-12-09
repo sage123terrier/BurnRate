@@ -177,7 +177,8 @@ def plan(conn: sqlite3.Connection, month: str) -> dict:
     assigned_future = sum(v for (m, _), v in assigned.items() if m > month)
     over_last = data["cash_over"].get(prev, 0.0)
     note = conn.execute("SELECT note FROM month_notes WHERE month = ?", (month,)).fetchone()
-    uncategorized = conn.execute(f"SELECT COUNT(*) FROM {TX_JOIN} WHERE {EFFECTIVE} IS NULL").fetchone()[0]
+    uncategorized = conn.execute(f"SELECT COUNT(*) FROM {TX_JOIN} WHERE {EFFECTIVE} IS NULL OR "
+                                 "(t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL)").fetchone()[0]
     return {"month": month, "ready_to_assign": r2(rta), "groups": groups_out, "uncategorized": uncategorized,
             "summary": {"left_over": r2(rta - income_this + assigned_this + assigned_future + over_last), "income": r2(income_this),
                         "assigned": r2(assigned_this), "assigned_future": r2(assigned_future), "overspent_last": r2(over_last)},
