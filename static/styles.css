@@ -18,16 +18,22 @@ a { color: var(--accent-text); }
 .muted { color: var(--muted); } .small { font-size: 12.5px; } .num { font-variant-numeric: tabular-nums; }
 .pos { color: var(--pos); } .over { color: var(--over); } .warn { color: var(--warn); }
 .sr { position: absolute; left: -9999px; }
+.nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#view.enter { animation: enter .18s ease-out; }
+@keyframes enter { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
 /* ---------- shell: sidebar on desktop, tab bar on phone ---------- */
 #side { display: none; }
-#tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; display: flex; background: var(--side); border-top: 1px solid var(--line);
-  padding-bottom: env(safe-area-inset-bottom); }
-#tabs a { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 9px 0 10px; font-size: 11px; font-weight: 500;
-  color: var(--muted); text-decoration: none; }
-#tabs a.on { color: var(--accent-text); }
-#tabs svg { width: 22px; height: 22px; }
-#view { min-height: 100vh; padding-bottom: 90px; }
+#tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; display: flex; background: #161412; border-top: 1px solid var(--line);
+  padding: 10px 4px calc(env(safe-area-inset-bottom) + 14px); }
+#tabs a { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 5px; font-size: 12px; font-weight: 500;
+  color: var(--muted); text-decoration: none; -webkit-tap-highlight-color: transparent; }
+#tabs .ind { width: 64px; height: 34px; border-radius: 17px; display: grid; place-items: center; transition: background .2s; }
+#tabs a:active .ind { background: rgba(255,255,255,.06); }
+#tabs a.on { color: var(--text); font-weight: 600; }
+#tabs a.on .ind { background: rgba(var(--accent-rgb), .22); color: var(--accent-text); }
+#tabs svg { width: 24px; height: 24px; }
+#view { min-height: 100vh; padding-bottom: 110px; }
 @media (min-width: 1000px) {
   #tabs { display: none; }
   #side { display: flex; flex-direction: column; gap: 2px; position: fixed; inset: 0 auto 0 0; width: 248px; padding: 14px 10px;
@@ -132,7 +138,28 @@ input.amt { justify-self: end; width: 104px; height: 28px; text-align: right; bo
   .bar-top { padding: 12px; gap: 10px; }
   .plan .bar-top > div:nth-child(2) { order: 3; flex: 1 1 100% !important; }
   .plan .bar-top > div:nth-child(3) { margin-left: auto; }
-  .rta { width: 100%; justify-content: space-between; }
+  .rta { width: 100%; justify-content: space-between; padding: 14px 14px 14px 18px; border-radius: 18px; }
+  .rta .v { font-size: 26px; letter-spacing: -.5px; } .rta .l { font-size: 13px; }
+  .rta .btn { height: 42px; padding: 0 18px; border-radius: 12px; font-size: 15px; }
+  .plan .bar-top { position: sticky; top: 0; z-index: 10; background: rgba(15,14,13,.92); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border-bottom: 0; }
+  .plan .bar-top h1 { font-size: 22px; }
+  .plan .bar-top .ib { width: 44px; height: 44px; } .plan .bar-top .ib svg { width: 22px; height: 22px; }
+  .trow:not(.grp) { padding-top: 14px; padding-bottom: 12px; row-gap: 8px; }
+  .trow .nm { font-size: 16px; font-weight: 500; }
+  .trow .pill { font-size: 15px; padding: 4px 12px; }
+  .namecell .sub, .namecell .prog { display: none; }
+  .pmeta { grid-column: 1 / -1; }
+  .pbar { height: 6px; border-radius: 3px; overflow: hidden; }
+  .pbar > div { height: 100%; background: rgba(0,0,0,.5); }
+  .pcap { font-size: 13px; margin-top: 7px; }
+  .trow.grp { min-height: 44px; font-size: 13px; }
+  .tabb { height: 36px; padding: 0 14px; font-size: 14px; }
+  .fab { width: 60px; height: 60px; border-radius: 20px; }
+  .field, input, select, textarea { font-size: 16px !important; }  /* stops Android/iOS zooming into fields */
+  button:active, .btn:active, .tabb:active, .trow:active { transform: scale(.98); }
+  .trow:active { transform: none; background: var(--hover); }
+  html, body { overscroll-behavior-y: none; -webkit-tap-highlight-color: transparent; user-select: none; }
+  input, textarea { user-select: text; }
 }
 
 /* ---------- transactions ---------- */
@@ -155,9 +182,10 @@ input.amt { justify-self: end; width: 104px; height: 28px; text-align: right; bo
 .av { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; font-weight: 700; background: #221F1C; color: var(--text2); flex: none; }
 .day { padding: 12px 16px 6px; font-size: 11.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; }
 .badge { font-size: 11px; font-weight: 600; color: var(--warn); background: var(--warn-bg); padding: 1px 6px; border-radius: 6px; margin-left: 6px; }
-.fab { position: fixed; right: 18px; bottom: calc(env(safe-area-inset-bottom) + 84px); z-index: 15; width: 56px; height: 56px; border-radius: 18px; border: 0;
+.fab { position: fixed; right: 18px; bottom: calc(env(safe-area-inset-bottom) + 104px); z-index: 15; width: 56px; height: 56px; border-radius: 18px; border: 0;
   background: var(--accent-btn); color: #fff; font-size: 28px; box-shadow: 0 8px 20px rgba(var(--accent-rgb), .35); }
 @media (min-width: 1000px) { .fab, .phone-only { display: none !important; } }
+button, .btn, .tabb { transition: transform .08s ease, background .15s; }
 @media (max-width: 999px) { .desk-only { display: none !important; } }
 
 /* ---------- sheets ---------- */
@@ -199,7 +227,7 @@ input.amt { justify-self: end; width: 104px; height: 28px; text-align: right; bo
 .swatches { display: flex; flex-wrap: wrap; gap: 10px; }
 .sw { width: 40px; height: 40px; border-radius: 12px; border: 0; } .sw.on { box-shadow: 0 0 0 3px var(--bg), 0 0 0 5px var(--text); }
 
-#toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(env(safe-area-inset-bottom) + 90px); z-index: 50; background: #2A2724;
+#toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(env(safe-area-inset-bottom) + 176px); z-index: 50; background: #2A2724;
   border: 1px solid var(--line3); padding: 9px 12px; border-radius: 10px; display: flex; gap: 10px; align-items: center; max-width: calc(100% - 24px);
   box-shadow: 0 8px 30px rgba(0,0,0,.5); font-size: 13.5px; }
 @media (min-width: 1000px) { #toast { bottom: 24px; margin-left: 124px; } }

@@ -119,6 +119,7 @@ function route() {
   document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("on", a.dataset.v === state.view));
   closeSheet();
   renderSide();
+  const v = $("#view"); v.classList.remove("enter"); void v.offsetWidth; v.classList.add("enter");
   ({ plan: viewPlan, tx: viewTx, reports: viewReports, settings: viewSettings }[state.view] || viewPlan)();
 }
 window.addEventListener("hashchange", route);
@@ -181,7 +182,7 @@ function drawPlan() {
     })),
     h("div", { style: "display:flex;gap:4px" },
       p.uncategorized ? h("a", { class: "btn alert", href: "#tx", onclick: () => { state.tx.filter = "none"; } }, `${p.uncategorized} need a category`) : null,
-      h("button", { class: "tabb", style: "color:var(--text2)", onclick: addGroupSheet }, "+ Group"),
+      h("button", { class: "tabb desk-only", style: "color:var(--text2)", onclick: addGroupSheet }, "+ Group"),
       h("button", { class: "tabb desk-only", style: "color:var(--text2)", onclick: run(async () => {
         const any = p.groups.some((g) => !g.collapsed); await api("/api/groups/collapse", "POST", { collapsed: any }); await refreshPlan(); drawPlan();
       }) }, p.groups.some((g) => !g.collapsed) ? "Collapse all" : "Expand all")));
@@ -208,12 +209,29 @@ function drawPlan() {
           h("span", { class: "c2" }, money(g.assigned)), h("span", { class: "c3" }, money(g.activity)), h("span", { class: "c4" }, money(g.available))),
         open ? cats.map(planRow) : null,
       ];
-    }));
+    }),
+    hiddenSection(),
+    h("div", { class: "phone-only", style: "padding:16px" }, h("button", { class: "btn wide", onclick: addGroupSheet }, "+ Add category group")));
 
   const view = $("#view");
   view.replaceChildren(h("div", { class: "plan" },
     h("div", { class: "main" }, top, filters, h("div", { style: "overflow-x:auto" }, table)),
-    h("aside", { class: "panel", "aria-label": "Details" }, panelContent())));
+    h("aside", { class: "panel", "aria-label": "Details" }, panelContent())),
+    h("button", { class: "fab", "aria-label": "Add transaction", onclick: addTxSheet }, "+"));
+}
+
+function hiddenSection() {
+  const hidden = state.plan.groups.flatMap((g) => g.categories.filter((c) => c.hidden && c.kind === "budget"));
+  if (!hidden.length || state.filter !== "all") return null;
+  const open = !!state.showHidden;
+  return [
+    h("div", { class: "trow grp" }, h("span", { class: "ck" }),
+      h("span", {}, h("button", { class: "chev" + (open ? "" : " closed"), "aria-expanded": String(open), onclick: () => { state.showHidden = !open; drawPlan(); } }, icon("down"), `Hidden (${hidden.length})`)),
+      h("span", { class: "c2" }), h("span", { class: "c3" }), h("span", { class: "c4" }, money(hidden.reduce((a, c) => a + c.available, 0)))),
+    open ? hidden.map((c) => h("div", { class: "trow", style: "opacity:.7" }, h("span", { class: "ck" }),
+      h("div", { class: "namecell" }, h("div", { class: "nm" }, c.name)), h("span", { class: "c2" }), h("span", { class: "c3" }),
+      h("span", { class: "c4" }, h("button", { class: "btn", onclick: run(async (e) => { e.stopPropagation(); await api(`/api/categories/${c.id}`, "PATCH", { hidden: false }); await refreshPlan(); drawPlan(); toast(`${c.name} is back.`); }) }, "Unhide")))) : null,
+  ];
 }
 
 function planRow(c) {
@@ -229,6 +247,22 @@ function planRow(c) {
   const amt = h("input", { class: "amt", value: c.assigned.toFixed(2), inputmode: "decimal", "aria-label": `${c.name} assigned`,
     onclick: (e) => e.stopPropagation(), onfocus: (e) => e.target.select(), onkeydown: (e) => { if (e.key === "Enter") e.target.blur(); if (e.key === "Escape") { e.target.value = c.assigned.toFixed(2); e.target.blur(); } },
     onchange: run(async (e) => { state.plan = await api(`/api/plan/${state.month}/${c.id}`, "PUT", { amount: evalMoney(e.target.value, c.assigned) }); drawPlan(); }) });
+  // phone: full-width bar + plain-language status under each category
+  const spent = Math.max(0, -c.activity), pool = spent + Math.max(0, c.available);
+  let cap, capCls = "muted";
+  if (c.kind === "ccpay") cap = c.available > 0 ? "Set aside for your next payment" : "Nothing set aside yet";
+  else if (c.status === "over") { cap = `Overspent by ${money(-c.available)}`; capCls = "over"; }
+  else if (c.status === "credit") { cap = `Overspent on credit by ${money(-c.available)}`; capCls = "warn"; }
+  else if (c.needed > 0) { cap = `${money(c.needed)} more needed` + (spent ? ` · spent ${money(spent)}` : ""); capCls = "warn"; }
+  else if (c.snoozed) cap = "Target snoozed this month";
+  else if (t && t.type === "by_date") cap = `${money(c.available)} of ${money(t.amount)} · by ${monthName(t.date.slice(0, 7))}`;
+  else if (c.available > 0) cap = (t ? "Funded" : "Available") + (spent ? ` · spent ${money(spent)} of ${money(pool)}` : "");
+  else cap = spent ? `Spent ${money(spent)}` : "Nothing assigned";
+  const fill = c.status === "over" ? "var(--over)" : c.status === "credit" || c.needed > 0 ? "var(--warn)" : c.available > 0 ? "var(--pos)" : "transparent";
+  const spentPct = c.available > 0 && pool ? Math.round(spent / pool * 100) : 0;
+  const meta = h("div", { class: "pmeta phone-only" },
+    h("div", { class: "pbar", style: `background:${c.available > 0 || c.available < 0 ? fill : "#26231F"}` }, spentPct ? h("div", { style: `width:${spentPct}%` }) : null),
+    h("div", { class: "pcap " + capCls }, cap));
   return h("div", { class: "trow" + (sel ? " sel" : ""), onclick: (e) => {
       if (!isDesk()) return categorySheet(c.id);
       if (e.shiftKey || e.ctrlKey || e.metaKey) { sel.has(c.id) ? state.selected.delete(c.id) : state.selected.add(c.id); }
@@ -237,9 +271,9 @@ function planRow(c) {
     } },
     h("span", { class: "ck" }, h("input", { type: "checkbox", class: "cb", checked: sel, "aria-label": `Select ${c.name}`, onclick: (e) => e.stopPropagation(),
       onchange: (e) => { e.target.checked ? state.selected.add(c.id) : state.selected.delete(c.id); drawPlan(); } })),
-    h("div", { style: "min-width:0;padding-right:16px" }, h("div", { style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, c.name), sub, bar),
+    h("div", { class: "namecell", style: "min-width:0;padding-right:16px" }, h("div", { class: "nm" }, c.name), sub, bar),
     amt, h("span", { class: "c3" }, money(c.activity)),
-    h("span", { class: "c4" }, h("span", { class: `pill ${c.status}` }, money(c.available))));
+    h("span", { class: "c4" }, h("span", { class: `pill ${c.status}` }, money(c.available))), meta);
 }
 // "150+25", "300/2" or "+10" (adds to the current amount) in the assigned box. A tiny parser: no eval.
 function evalMoney(text, current) {
