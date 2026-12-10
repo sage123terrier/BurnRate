@@ -524,3 +524,18 @@ def test_manual_accounts_running_balance_and_reconcile(env):
     assert {a["id"]: a for a in client.get("/api/accounts").json()}[venmo]["balance"] == 170
     assert client.delete(f"/api/accounts/{loan}", headers=H).status_code == 200
     assert client.post("/api/transactions", headers=H, json={"account_id": "nope", "date": m + "-02", "payee": "X", "amount": -1}).status_code == 400
+
+
+def test_weekly_and_yearly_targets(env):
+    client, *_ = env
+    login(client)
+    m = month()
+    ids = cat_ids(client)
+    weeks = budget.weekdays_in(m, 4)
+    assert budget.weekdays_in("2026-12", 4) == 4 and budget.weekdays_in("2026-01", 4) == 5
+    client.patch(f"/api/categories/{ids['Groceries']}", headers=H, json={"target_type": "weekly", "target_amount": 100, "target_date": "4"})
+    due = budget.add_months(m, 3)
+    client.patch(f"/api/categories/{ids['Travel']}", headers=H, json={"target_type": "yearly", "target_amount": 1200, "target_date": due + "-01"})
+    cats = {c["name"]: c for g in client.get(f"/api/plan?month={m}").json()["groups"] for c in g["categories"]}
+    assert cats["Groceries"]["needed"] == 100 * weeks
+    assert cats["Travel"]["needed"] == 300

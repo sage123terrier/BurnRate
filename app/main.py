@@ -581,7 +581,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     @app.patch("/api/categories/{cid}", dependencies=auth)
     def edit_category(cid: int, body: CategoryEditBody):
         data = body.model_dump(exclude_unset=True)
-        if data.get("target_type") not in (None, "monthly", "by_date", "balance"):
+        if data.get("target_type") not in (None, "monthly", "weekly", "yearly", "by_date", "balance"):
             raise HTTPException(400, "Bad target type")
         for field, value in data.items():
             conn.execute(f"UPDATE categories SET {field} = ? WHERE id = ?", (value, cid))

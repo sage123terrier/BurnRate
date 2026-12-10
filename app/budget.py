@@ -28,6 +28,13 @@ def months_between(a: str, b: str) -> int:
     return (int(b[:4]) - int(a[:4])) * 12 + int(b[5:7]) - int(a[5:7])
 
 
+def weekdays_in(month: str, weekday: int) -> int:
+    """How many times a weekday (0 = Monday) falls in a month."""
+    import calendar
+    y, m = map(int, month.split("-"))
+    return sum(1 for d in range(1, calendar.monthrange(y, m)[1] + 1) if calendar.weekday(y, m, d) == weekday % 7)
+
+
 def this_month() -> str:
     return date.today().isoformat()[:7]
 
@@ -152,7 +159,7 @@ def plan(conn: sqlite3.Connection, month: str) -> dict:
             else:
                 status = "zero"
             amt = c["target_amount"] or 0
-            overfunded = bool(c["target_type"]) and amt > 0 and (cell["assigned"] if c["target_type"] == "monthly" else av) > amt + 0.004
+            overfunded = c["target_type"] not in (None, "weekly") and amt > 0 and (cell["assigned"] if c["target_type"] == "monthly" else av) > amt + 0.004
             auto = {"underfunded": cell["assigned"] + need, "assigned_last": assigned[(prev, cid)], "spent_last": spent(prev, cid),
                     "avg_assigned": sum(assigned[(m, cid)] for m in last3) / 3, "avg_spent": sum(spent(m, cid) for m in last3) / 3,
                     "reset_available": cell["assigned"] - max(av, 0.0), "reset_assigned": 0.0}
@@ -196,6 +203,14 @@ def _target(c, month: str, assigned: float, available: float, start: float) -> t
         return 0.0, 0.0
     if t == "monthly":
         return max(0.0, amt - assigned), min(1.0, max(0.0, assigned / amt))
+    if t == "weekly":
+        need = amt * weekdays_in(month, int(c["target_date"] or 0))
+        return max(0.0, need - assigned), min(1.0, max(0.0, assigned / need)) if need else 0.0
+    if t == "yearly" and c["target_date"]:
+        due_m = c["target_date"][5:7]
+        due = f"{month[:4]}-{due_m}" if month[5:7] <= due_m else f"{int(month[:4]) + 1}-{due_m}"
+        left = months_between(month, due) + 1
+        return max(0.0, (amt - start) / left - assigned), min(1.0, max(0.0, available / amt))
     if t == "by_date" and c["target_date"]:
         left = max(1, months_between(month, c["target_date"][:7]) + 1)
         return max(0.0, (amt - start) / left - assigned), min(1.0, max(0.0, available / amt))

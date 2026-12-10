@@ -421,12 +421,16 @@ function inspector(c) {
   const after = async (msg) => { await refreshPlan(); drawPlan(); if (!isDesk()) categorySheet(id); if (msg) toast(msg); };
   const quick = [["Underfunded", c.auto.underfunded], ["Assigned last month", c.auto.assigned_last], ["Spent last month", c.auto.spent_last],
     ["Average assigned", c.auto.avg_assigned], ["Average spent", c.auto.avg_spent]];
-  const ttype = h("select", { class: "field" }, [["", "No target"], ["monthly", "Need this much every month"], ["by_date", "Save this much by a date"], ["balance", "Keep this balance"]]
+  const ttype = h("select", { class: "field" }, [["", "No target"], ["monthly", "Need this much every month"], ["weekly", "Need this much every week"], ["yearly", "Need this much every year"],
+    ["by_date", "Save this much by a date"], ["balance", "Refill up to this balance"]]
     .map(([v, l]) => h("option", { value: v, selected: (t.type || "") === v }, l)));
   const tamt = h("input", { class: "field num", inputmode: "decimal", placeholder: "Amount", value: t.amount ?? "" });
-  const tdate = h("input", { class: "field", type: "month", value: t.date ? t.date.slice(0, 7) : addMonths(state.month, 3) });
-  const dateWrap = h("div", {}, tdate);
-  const syncT = () => dateWrap.classList.toggle("hidden", ttype.value !== "by_date");
+  const tdate = h("input", { class: "field", type: "month", value: t.date && t.date.length > 1 ? t.date.slice(0, 7) : addMonths(state.month, 3) });
+  const tday = h("select", { class: "field" }, ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    .map((d, i) => h("option", { value: i, selected: t.type === "weekly" && String(i) === t.date }, `Every ${d}`)));
+  const dateWrap = h("div", {}, tdate, tday);
+  const syncT = () => { dateWrap.classList.toggle("hidden", !["by_date", "yearly", "weekly"].includes(ttype.value));
+    tdate.classList.toggle("hidden", ttype.value === "weekly"); tday.classList.toggle("hidden", ttype.value !== "weekly"); };
   ttype.onchange = syncT; syncT();
   const moveAmt = h("input", { class: "field num", inputmode: "decimal", placeholder: "Amount", value: c.available < 0 ? (-c.available).toFixed(2) : "" });
   const moveOther = h("select", { class: "field" }, h("option", { value: "" }, "Ready to Assign"), [...others].sort((a, b) => b.available - a.available).map((o, i) => h("option", { value: o.id, selected: c.available < 0 && i === 0 && o.available >= -c.available }, `${o.name} (${money(o.available)})`)));
@@ -462,7 +466,7 @@ function inspector(c) {
       h("div", { style: "display:flex;flex-direction:column;gap:8px" }, ttype, tamt, dateWrap,
         h("div", { class: "row2" },
           h("button", { class: "btn", onclick: run(async () => {
-            await api(`/api/categories/${id}`, "PATCH", ttype.value ? { target_type: ttype.value, target_amount: parseMoney(tamt.value), target_date: ttype.value === "by_date" ? tdate.value + "-01" : null }
+            await api(`/api/categories/${id}`, "PATCH", ttype.value ? { target_type: ttype.value, target_amount: parseMoney(tamt.value), target_date: ttype.value === "weekly" ? tday.value : ["by_date", "yearly"].includes(ttype.value) ? tdate.value + "-01" : null }
               : { target_type: null, target_amount: null, target_date: null });
             await after("Target saved.");
           }) }, "Save target"),
