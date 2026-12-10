@@ -496,3 +496,31 @@ def test_payee_rename_and_rules(env):
     assert client.get("/api/rules").json()[0]["category_id"] is None
     client.put(f"/api/payees/{merchant}", headers=H, json={"name": ""})
     assert client.get("/api/rules").json() == []
+
+
+def test_manual_accounts_running_balance_and_reconcile(env):
+    client, *_ = env
+    login(client)
+    m = month()
+    ids = cat_ids(client)
+    rta = ids["Ready to Assign"]
+    before = client.get(f"/api/plan?month={m}").json()["ready_to_assign"]
+    venmo = client.post("/api/accounts", headers=H, json={"name": "Venmo", "balance": 200}).json()["id"]
+    loan = client.post("/api/accounts", headers=H, json={"name": "Car loan", "type": "loan", "balance": -9000}).json()["id"]
+    assert client.get(f"/api/plan?month={m}").json()["ready_to_assign"] == before + 200   # loan is tracking only
+    client.post("/api/transactions", headers=H, json={"account_id": venmo, "date": m + "-02", "payee": "Pizza", "amount": -25,
+                                                       "category_id": ids["Dining Out"]})
+    client.post("/api/transactions", headers=H, json={"account_id": loan, "date": m + "-02", "payee": "Interest", "amount": -40})
+    assert client.get(f"/api/plan?month={m}").json()["ready_to_assign"] == before + 200
+    accts = {a["id"]: a for a in client.get("/api/accounts").json()}
+    assert accts[venmo]["balance"] == 175 and accts[loan]["tracking"] == 1
+    rows = client.get(f"/api/transactions?account_id={venmo}&days=3650").json()
+    assert rows[0]["running"] == 175
+    r = client.post(f"/api/accounts/{venmo}/reconcile", headers=H, json={"balance": 170}).json()
+    assert r == {"ok": False, "difference": -5, "balance": 175}
+    r = client.post(f"/api/accounts/{venmo}/reconcile", headers=H, json={"balance": 170, "adjust": True}).json()
+    assert r["ok"] and client.get("/api/accounts").json() and all(
+        x["reconciled"] for x in client.get(f"/api/transactions?account_id={venmo}&days=3650").json())
+    assert {a["id"]: a for a in client.get("/api/accounts").json()}[venmo]["balance"] == 170
+    assert client.delete(f"/api/accounts/{loan}", headers=H).status_code == 200
+    assert client.post("/api/transactions", headers=H, json={"account_id": "nope", "date": m + "-02", "payee": "X", "amount": -1}).status_code == 400

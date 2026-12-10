@@ -46,9 +46,10 @@ CREATE TABLE IF NOT EXISTS moves (                  -- assignment history for un
 MIGRATIONS = {
     "categories": [("note", "TEXT"), ("snoozed", "TEXT"), ("account_id", "TEXT")],
     "groups": [("collapsed", "INTEGER NOT NULL DEFAULT 0"), ("system", "INTEGER NOT NULL DEFAULT 0")],
-    "accounts": [("nickname", "TEXT")],
+    "accounts": [("nickname", "TEXT"), ("tracking", "INTEGER NOT NULL DEFAULT 0"), ("reconciled_at", "TEXT")],
     "transactions": [("needs_review", "INTEGER NOT NULL DEFAULT 0"), ("notified", "INTEGER NOT NULL DEFAULT 1"),
-                     ("first_seen", "TEXT"), ("is_split", "INTEGER NOT NULL DEFAULT 0"), ("split_of", "TEXT")],
+                     ("first_seen", "TEXT"), ("is_split", "INTEGER NOT NULL DEFAULT 0"), ("split_of", "TEXT"),
+                     ("reconciled", "INTEGER NOT NULL DEFAULT 0")],
 }
 
 

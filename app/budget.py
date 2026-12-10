@@ -43,7 +43,7 @@ def _ledger(conn: sqlite3.Connection):
             f"SELECT substr(t.date,1,7) m, {EFFECTIVE} c, cat.kind kind, a.type atype, t.account_id acc, "
             "SUM(CASE WHEN t.amount < 0 THEN t.amount ELSE 0 END) o, SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END) i "
             f"FROM {TX_JOIN} JOIN accounts a ON a.id = t.account_id LEFT JOIN categories cat ON cat.id = {EFFECTIVE} "
-            "GROUP BY m, c, kind, atype, acc"):
+            "WHERE a.tracking = 0 GROUP BY m, c, kind, atype, acc"):
         m, c, credit = r["m"], r["c"], r["atype"] == "credit"
         months.add(m)
         if r["kind"] == "income":

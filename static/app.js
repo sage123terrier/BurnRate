@@ -535,7 +535,10 @@ const viewTx = run(async (rowsOnly = false) => {
   const header = h("div", { class: "bar-top", style: "align-items:flex-end;justify-content:space-between" },
     h("div", {}, h("h1", {}, title),
       h("div", { class: "small muted num", style: "display:flex;gap:18px;margin-top:6px;flex-wrap:wrap" },
-        acct ? h("span", {}, "Balance ", h("b", { class: acct.balance < 0 ? "over" : "", style: "color:var(--text)" }, money(acct.balance)))
+        acct ? [h("span", {}, "Balance ", h("b", { class: acct.balance < 0 ? "over" : "", style: "color:var(--text)" }, money(acct.balance))),
+          acct.tracking ? h("span", {}, "Tracking (not in budget)") : null,
+          h("span", {}, acct.reconciled_at ? `Reconciled ${shortDate(acct.reconciled_at.slice(0, 10))}` : "Never reconciled"),
+          h("button", { class: "tabb", onclick: () => reconcileSheet(acct) }, "Reconcile")]
           : [h("span", {}, "Cash ", h("b", { style: "color:var(--text)" }, money(cash))), h("span", {}, "Credit ", h("b", { class: "over" }, money(credit))), h("span", {}, "Net ", h("b", { style: "color:var(--text)" }, money(cash + credit)))])),
     h("div", { style: "display:flex;gap:6px;flex-wrap:wrap;align-items:center" },
       h("label", { class: "btn", style: "width:210px;cursor:text" }, h("span", { class: "sr" }, "Search"), search),
@@ -554,16 +557,17 @@ const viewTx = run(async (rowsOnly = false) => {
 
   // desktop ledger
   const ledger = h("div", { class: "desk-only", style: "overflow-x:auto" }, h("div", { class: "ttbl" },
-    h("div", { class: "tx head" }, h("span", {}), h("span", {}, "Date"), h("span", {}, "Account"), h("span", {}, "Payee"), h("span", {}, "Category"), h("span", {}, "Memo"),
+    h("div", { class: "tx head" }, h("span", {}), h("span", {}, "Date"), h("span", {}, acct ? "Balance" : "Account"), h("span", {}, "Payee"), h("span", {}, "Category"), h("span", {}, "Memo"),
       h("span", { class: "r" }, "Outflow"), h("span", { class: "r" }, "Inflow"), h("span", {})),
     rows.map((t) => h("div", { class: "tx" + (f.sel.has(t.id) ? " sel" : "") },
       h("span", { class: "ck" }, h("input", { type: "checkbox", class: "cb", checked: f.sel.has(t.id), "aria-label": "Select", onchange: (e) => { e.target.checked ? f.sel.add(t.id) : f.sel.delete(t.id); viewTx(true); } })),
-      h("span", { class: "muted" }, shortDate(t.date)), h("span", { style: "color:var(--text2)" }, t.last_four ? `${t.account} ··${t.last_four}` : t.account),
+      h("span", { class: "muted" }, shortDate(t.date)), acct && t.running != null ? h("span", { class: "num", style: "color:var(--text2)" }, money(t.running))
+        : h("span", { style: "color:var(--text2)" }, t.last_four ? `${t.account} ··${t.last_four}` : t.account),
       h("span", { style: "font-weight:500" }, payeeOf(t)),
       h("span", {}, tagFor(t)),
       h("span", {}, h("input", { class: "memo", value: t.memo || "", placeholder: "", "aria-label": "Memo", onchange: run(async (e) => { await api(`/api/transactions/${encodeURIComponent(t.id)}`, "PATCH", { memo: e.target.value }); }) })),
       h("span", { class: "r" }, t.amount < 0 ? money(-t.amount) : ""), h("span", { class: "r pos" }, t.amount > 0 ? money(t.amount) : ""),
-      h("span", { title: t.status === "pending" ? "Pending" : "Cleared", style: `text-align:center;color:${t.status === "pending" ? "var(--warn)" : "#4A4540"}` }, t.status === "pending" ? "◔" : "✓"))),
+      h("span", { title: t.status === "pending" ? "Pending" : t.reconciled ? "Reconciled" : "Cleared", style: `text-align:center;color:${t.status === "pending" ? "var(--warn)" : t.reconciled ? "var(--pos)" : "#4A4540"}` }, t.status === "pending" ? "◔" : t.reconciled ? "🔒" : "✓"))),
     rows.length ? null : h("p", { class: "muted", style: "padding:16px 20px" }, "Nothing here.")));
   if (f.sel.size) {
     const selRows = rows.filter((t) => f.sel.has(t.id));
@@ -581,7 +585,8 @@ const viewTx = run(async (rowsOnly = false) => {
       h("div", { class: "av" }, t.merchant.replace(/[^A-Z0-9]/gi, "").slice(0, 1) || "?"),
       h("div", { style: "flex:1;min-width:0" }, h("div", { class: "m" }, payeeOf(t), t.status === "pending" ? h("span", { class: "badge" }, "Pending") : null),
         h("div", { style: "margin-top:4px" }, tagFor(t))),
-      h("div", { class: "num", style: `font-weight:600;${t.amount > 0 ? "color:var(--pos)" : ""}` }, (t.amount > 0 ? "+" : "") + money(t.amount))));
+      h("div", { class: "num", style: `text-align:right;font-weight:600;${t.amount > 0 ? "color:var(--pos)" : ""}` }, (t.amount > 0 ? "+" : "") + money(t.amount),
+        acct && t.running != null ? h("div", { class: "muted", style: "font-weight:400;font-size:12px" }, money(t.running)) : null)));
   }
   if (!rows.length) list.append(h("p", { class: "muted", style: "padding:16px" }, "Nothing here."));
 
@@ -703,6 +708,19 @@ function splitSheet(t) {
     h("button", { class: "btn primary wide", onclick: save }, "Save split"));
 }
 
+function reconcileSheet(a) {
+  const bal = h("input", { class: "field num", inputmode: "decimal", placeholder: "Balance your bank shows", value: a.balance.toFixed(2) });
+  const out = h("div", {});
+  const go = (adjust) => run(async () => {
+    const r = await api(`/api/accounts/${encodeURIComponent(a.id)}/reconcile`, "POST", { balance: parseMoney(bal.value), adjust });
+    if (r.ok) { closeSheet(); viewTx(true); return toast(r.difference ? `Reconciled with a ${money(r.difference)} adjustment.` : "Reconciled. Balances match."); }
+    out.replaceChildren(h("p", { class: "warn" }, `Off by ${money(r.difference)}. BurnRate shows ${money(r.balance)}.`),
+      a.item_id ? h("p", { class: "muted" }, "This balance comes from your bank. Try Sync, or look for a missing charge.")
+        : h("button", { class: "btn primary wide", onclick: go(true) }, `Add a ${money(r.difference)} adjustment and reconcile`));
+  });
+  openSheet(sheetHead(`Reconcile ${a.name}`, "Does BurnRate's balance match your bank?"), bal, out, h("button", { class: "btn primary wide", onclick: go(false) }, "Check"));
+}
+
 const addTxSheet = run(async () => {
   if (!state.cats) await loadCats();
   const date = h("input", { class: "field", type: "date", value: new Date().toISOString().slice(0, 10) });
@@ -714,10 +732,13 @@ const addTxSheet = run(async () => {
     categories.filter((c) => c.kind === "income").map((c) => h("option", { value: c.id }, c.name)),
     groups.map((g) => { const k = categories.filter((c) => c.group_id === g.id && c.kind === "budget" && !c.hidden); return k.length ? h("optgroup", { label: g.name }, k.map((c) => h("option", { value: c.id }, c.name))) : null; }));
   const memo = h("input", { class: "field", placeholder: "Memo (optional)" });
-  openSheet(sheetHead("Add cash transaction"), payee, h("div", { class: "row2" }, amount, dir), h("div", { class: "row2" }, date, cat), memo,
+  const own = (state.accounts || await api("/api/accounts")).filter((a) => !a.item_id);
+  const cur = state.tx.filter.startsWith("acct:") ? state.tx.filter.slice(5) : "manual";
+  const acctSel = h("select", { class: "field" }, own.map((a) => h("option", { value: a.id, selected: a.id === cur }, a.name)));
+  openSheet(sheetHead("Add transaction"), own.length > 1 ? acctSel : null, payee, h("div", { class: "row2" }, amount, dir), h("div", { class: "row2" }, date, cat), memo,
     h("button", { class: "btn primary wide", onclick: run(async () => {
       if (!payee.value.trim() || !parseMoney(amount.value)) return toast("Add a payee and amount.");
-      await api("/api/transactions", "POST", { date: date.value, payee: payee.value.trim(), amount: Math.abs(parseMoney(amount.value)) * +dir.value,
+      await api("/api/transactions", "POST", { account_id: own.length > 1 ? acctSel.value : "manual", date: date.value, payee: payee.value.trim(), amount: Math.abs(parseMoney(amount.value)) * +dir.value,
         category_id: cat.value ? +cat.value : null, memo: memo.value || null });
       closeSheet(); viewTx(); toast("Added.");
     }) }, "Add"));
@@ -860,6 +881,21 @@ const viewSettings = run(async () => {
               await api(`/api/items/${encodeURIComponent(it.id)}`, "DELETE"); viewSettings();
             }) }, "Remove")))),
         h("button", { class: "btn primary wide", style: "margin-top:12px", onclick: () => openPlaid() }, "+ Link a bank")),
+      h("section", { class: "card" }, h("div", { class: "sec" }, "Manual & tracking accounts"),
+        h("p", { class: "muted" }, "Cash, Venmo, or anything your bank link misses. Loans and investments are tracked for net worth but stay out of the budget."),
+        accounts.filter((a) => !a.item_id && a.id !== "manual").map((a) => h("div", { class: "li" },
+          h("span", {}, `${a.name} · ${money(a.balance)}` + (a.tracking ? " · tracking" : "")),
+          h("button", { class: "btn", onclick: run(async () => { if (!confirm(`Delete ${a.name} and its transactions?`)) return; await api(`/api/accounts/${a.id}`, "DELETE"); viewSettings(); }) }, "Delete"))),
+        h("button", { class: "btn wide", onclick: () => {
+          const name = h("input", { class: "field", placeholder: "Name, e.g. Venmo" });
+          const type = h("select", { class: "field" }, [["depository", "Cash / checking"], ["credit", "Credit card"], ["loan", "Loan (tracking)"], ["investment", "Investment (tracking)"], ["other", "Other asset (tracking)"]].map(([v, l]) => h("option", { value: v }, l)));
+          const bal = h("input", { class: "field num", inputmode: "decimal", placeholder: "Current balance (negative if you owe)" });
+          openSheet(sheetHead("Add account"), name, type, bal, h("button", { class: "btn primary wide", onclick: run(async () => {
+            if (!name.value.trim()) return toast("Give it a name.");
+            await api("/api/accounts", "POST", { name: name.value.trim(), type: type.value, tracking: type.value === "other", balance: parseMoney(bal.value) });
+            closeSheet(); viewSettings(); toast("Account added.");
+          }) }, "Add account"));
+        } }, "+ Add manual account")),
       h("section", { class: "card" }, h("div", { class: "sec" }, "Payees & rules"),
         h("p", { class: "muted" }, "Renamed payees and \"Always for\" category rules."),
         h("button", { class: "btn wide", onclick: rulesSheet }, "Manage payees & rules")),

@@ -22,7 +22,7 @@ from .budget import r2
 from .config import ROOT, Settings, load_settings
 from .security import LoginLimiter, Sessions, TokenVault, verify_password
 from .plaid import PlaidClient, PlaidError
-from .sync import save_item, sync_all, sync_item
+from .sync import ensure_card_category, save_item, sync_all, sync_item
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("burnrate")
@@ -136,7 +136,20 @@ class SplitBody(BaseModel):
     parts: list[SplitPart]
 
 
+class NewAccountBody(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    type: str = "depository"
+    tracking: bool = False
+    balance: float = Field(default=0, ge=-1e12, le=1e12)
+
+
+class ReconcileBody(BaseModel):
+    balance: float = Field(ge=-1e12, le=1e12)
+    adjust: bool = False
+
+
 class NewTxBody(BaseModel):
+    account_id: str = "manual"
     date: date
     payee: str = Field(min_length=1, max_length=80)
     amount: float = Field(ge=-1e9, le=1e9)
@@ -471,6 +484,62 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         conn.commit()
         return {"ok": True}
 
+    def _balance(account_id: str) -> float:
+        row = next((a for a in accounts() if a["id"] == account_id), None)
+        if row is None:
+            raise HTTPException(404, "Account not found")
+        return row["balance"]
+
+    @app.post("/api/accounts", dependencies=auth)
+    def add_account(body: NewAccountBody):
+        if body.type not in ("depository", "credit", "loan", "investment", "other"):
+            raise HTTPException(400, "Unknown account type")
+        aid = "acct_" + secrets.token_hex(6)
+        tracking = body.tracking or body.type in ("loan", "investment")
+        conn.execute("INSERT INTO accounts (id, name, type, institution, tracking) VALUES (?, ?, ?, 'Manual', ?)",
+                     (aid, body.name.strip(), body.type, int(tracking)))
+        if body.type == "credit" and not tracking:
+            ensure_card_category(conn, aid, body.name.strip(), None)
+        if body.balance:
+            income = conn.execute("SELECT id FROM categories WHERE kind = 'income' ORDER BY id LIMIT 1").fetchone()
+            conn.execute("INSERT INTO transactions (id, account_id, date, description, merchant, amount, status, auto_key, "
+                         "category_id, manual, reconciled) VALUES (?, ?, ?, 'Starting balance', 'STARTING BALANCE', ?, 'posted', 'manual', ?, 1, 1)",
+                         ("manual_" + secrets.token_hex(8), aid, date.today().isoformat(), r2(body.balance),
+                          None if tracking or not income else income["id"]))
+        conn.commit()
+        return {"id": aid}
+
+    @app.delete("/api/accounts/{account_id}", dependencies=auth)
+    def delete_account(account_id: str):
+        acct = conn.execute("SELECT item_id FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if acct is None or acct["item_id"] is not None or account_id == "manual":
+            raise HTTPException(400, "Only accounts you created can be deleted here")
+        conn.execute("DELETE FROM transactions WHERE account_id = ?", (account_id,))
+        conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+        conn.commit()
+        return {"ok": True}
+
+    @app.post("/api/accounts/{account_id}/reconcile", dependencies=auth)
+    def reconcile(account_id: str, body: ReconcileBody):
+        """Compare our balance with the bank's. If they match (or you accept an adjustment), lock posted rows."""
+        ours = _balance(account_id)
+        diff = r2(body.balance - ours)
+        if abs(diff) >= 0.005:
+            if not body.adjust:
+                return {"ok": False, "difference": diff, "balance": r2(ours)}
+            acct = conn.execute("SELECT item_id, tracking FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            if acct["item_id"] is not None:
+                raise HTTPException(400, "Bank-linked balances come from your bank; sync instead")
+            income = conn.execute("SELECT id FROM categories WHERE kind = 'income' ORDER BY id LIMIT 1").fetchone()
+            conn.execute("INSERT INTO transactions (id, account_id, date, description, merchant, amount, status, auto_key, "
+                         "category_id, manual) VALUES (?, ?, ?, 'Balance adjustment', 'BALANCE ADJUSTMENT', ?, 'posted', 'manual', ?, 1)",
+                         ("manual_" + secrets.token_hex(8), account_id, date.today().isoformat(), diff,
+                          None if acct["tracking"] or not income else income["id"]))
+        conn.execute("UPDATE transactions SET reconciled = 1 WHERE account_id = ? AND COALESCE(status, 'posted') != 'pending'", (account_id,))
+        conn.execute("UPDATE accounts SET reconciled_at = datetime('now') WHERE id = ?", (account_id,))
+        conn.commit()
+        return {"ok": True, "difference": diff, "balance": r2(body.balance)}
+
     # ---------- categories ----------
     @app.get("/api/categories", dependencies=auth)
     def categories():
@@ -532,7 +601,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     def list_transactions(days: int = 90, category_id: int | None = None, uncategorized: bool = False, review: bool = False,
                           account_id: str | None = None, q: str | None = None, month: str | None = None,
                           limit: int = 400):
-        sql = (f"SELECT t.id, t.date, t.description, t.merchant, t.amount, t.status, t.memo, t.manual, t.split_of, "
+        sql = (f"SELECT t.id, t.date, t.description, t.merchant, t.amount, t.status, t.memo, t.manual, t.split_of, t.reconciled, "
                f"({budget.EFFECTIVE} IS NULL OR (t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL)) AS review, "
                f"{budget.EFFECTIVE} AS category_id, c.name AS category, c.kind, t.category_id IS NOT NULL AS edited, "
                f"COALESCE(a.nickname, a.name) AS account, a.last_four, a.type AS account_type, pn.name AS payee_name "
@@ -560,7 +629,16 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
             params += [f"%{q}%"] * 4
         sql += " ORDER BY t.date DESC, t.id LIMIT ?"
         params.append(max(1, min(limit, 5000)))
-        return [dict(r) for r in conn.execute(sql, params)]
+        rows = [dict(r) for r in conn.execute(sql, params)]
+        if account_id and not (category_id or uncategorized or review or q):
+            # running balance, newest first, walking back from today's balance
+            run_bal = _balance(account_id) - sum(x["amount"] for x in conn.execute(
+                "SELECT amount FROM transactions WHERE account_id = ? AND is_split = 0 AND date > ?",
+                (account_id, month + "-31" if month else "9999")))
+            for r in rows:
+                r["running"] = r2(run_bal)
+                run_bal -= r["amount"]
+        return rows
 
     @app.post("/api/transactions/{tx_id}/confirm", dependencies=auth)
     def confirm_transaction(tx_id: str):
@@ -623,10 +701,13 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
 
     @app.post("/api/transactions", dependencies=auth)
     def add_transaction(body: NewTxBody):
+        acct = conn.execute("SELECT item_id FROM accounts WHERE id = ?", (body.account_id,)).fetchone()
+        if acct is None or acct["item_id"] is not None:
+            raise HTTPException(400, "Add transactions only to accounts you created")
         tx_id = "manual_" + secrets.token_hex(8)
         conn.execute("INSERT INTO transactions (id, account_id, date, description, merchant, amount, status, auto_key, "
-                     "category_id, memo, manual) VALUES (?, 'manual', ?, ?, ?, ?, 'posted', 'manual', ?, ?, 1)",
-                     (tx_id, body.date.isoformat(), body.payee, body.payee.upper()[:60], r2(body.amount), body.category_id, body.memo))
+                     "category_id, memo, manual) VALUES (?, ?, ?, ?, ?, ?, 'posted', 'manual', ?, ?, 1)",
+                     (tx_id, body.account_id, body.date.isoformat(), body.payee, body.payee.upper()[:60], r2(body.amount), body.category_id, body.memo))
         conn.commit()
         return {"id": tx_id}
 
@@ -648,7 +729,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     @app.get("/api/accounts", dependencies=auth)
     def accounts():
         return [dict(r) for r in conn.execute(
-            "SELECT a.id, COALESCE(a.nickname, a.name) AS name, a.type, a.last_four, a.institution, a.item_id, "
+            "SELECT a.id, COALESCE(a.nickname, a.name) AS name, a.type, a.last_four, a.institution, a.item_id, a.tracking, a.reconciled_at, "
             "CASE WHEN a.balance IS NULL THEN (SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE account_id = a.id AND is_split = 0) "
             "WHEN a.type IN ('credit', 'loan') THEN -a.balance ELSE a.balance END AS balance "
             "FROM accounts a ORDER BY a.type = 'credit', a.item_id IS NULL, a.institution, a.name")]
