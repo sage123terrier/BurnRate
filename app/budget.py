@@ -41,7 +41,38 @@ def this_month() -> str:
 
 
 # ---------------------------------------------------------------- plan
-def _ledger(conn: sqlite3.Connection):
+def setting(conn: sqlite3.Connection, key: str, default=None):
+    import json
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return json.loads(row["value"]) if row else default
+
+
+def budget_start(conn: sqlite3.Connection) -> str:
+    """First month the budget counts. Set in Settings; otherwise the first month with any data."""
+    s = setting(conn, "budget_start")
+    if s:
+        return s
+    row = conn.execute("SELECT MIN(m) FROM (SELECT MIN(substr(date,1,7)) m FROM transactions "
+                       "UNION ALL SELECT MIN(month) FROM assignments)").fetchone()
+    return row[0] or this_month()
+
+
+def opening_balances(conn: sqlite3.Connection, start: str) -> dict[str, tuple[str, float]]:
+    """Each on-budget account's balance just before `start`: today's balance minus everything since.
+    Returns account id -> (type, signed amount; negative means owed)."""
+    out = {}
+    for a in conn.execute(
+            "SELECT a.id, a.type, CASE WHEN a.balance IS NULL THEN (SELECT COALESCE(SUM(amount), 0) FROM transactions "
+            "WHERE account_id = a.id AND is_split = 0) WHEN a.type IN ('credit', 'loan') THEN -a.balance ELSE a.balance END AS bal, "
+            "(SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE account_id = a.id AND is_split = 0 AND date >= ?) AS since "
+            "FROM accounts a WHERE a.tracking = 0", (start + "-01",)):
+        amt = r2(a["bal"] - a["since"])
+        if abs(amt) >= 0.005:
+            out[a["id"]] = (a["type"], amt)
+    return out
+
+
+def _ledger(conn: sqlite3.Connection, start: str = "0000-00"):
     """Per month and category: cash/credit outflows and inflows, card payments, income."""
     cash_out, cash_in = defaultdict(float), defaultdict(float)
     card_out, card_in = defaultdict(float), defaultdict(float)   # (m, cid, card) -> amount
@@ -51,7 +82,7 @@ def _ledger(conn: sqlite3.Connection):
             f"SELECT substr(t.date,1,7) m, {EFFECTIVE} c, cat.kind kind, a.type atype, t.account_id acc, "
             "SUM(CASE WHEN t.amount < 0 THEN t.amount ELSE 0 END) o, SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END) i "
             f"FROM {TX_JOIN} JOIN accounts a ON a.id = t.account_id LEFT JOIN categories cat ON cat.id = {EFFECTIVE} "
-            "WHERE a.tracking = 0 GROUP BY m, c, kind, atype, acc"):
+            "WHERE a.tracking = 0 AND t.date >= ? GROUP BY m, c, kind, atype, acc", (start + "-01",)):
         m, c, credit = r["m"], r["c"], r["atype"] == "credit"
         months.add(m)
         if r["kind"] == "income":
@@ -74,17 +105,31 @@ def compute(conn: sqlite3.Connection, through: str) -> dict:
     cats = conn.execute("SELECT * FROM categories ORDER BY sort, id").fetchall()
     budget_ids = [c["id"] for c in cats if c["kind"] == "budget"]
     card_cat = {c["account_id"]: c["id"] for c in cats if c["kind"] == "ccpay"}
-    cash_out, cash_in, card_out, card_in, payments, income, months = _ledger(conn)
+    start = budget_start(conn)
+    cash_out, cash_in, card_out, card_in, payments, income, months = _ledger(conn, start)
     assigned = defaultdict(float)
-    for r in conn.execute("SELECT month, category_id, amount FROM assignments"):
+    for r in conn.execute("SELECT month, category_id, amount FROM assignments WHERE month >= ?", (start,)):
         assigned[(r["month"], r["category_id"])] = r["amount"]
         months.add(r["month"])
+    # money you already had when the budget starts: cash lands in Ready to Assign; card debt is set
+    # aside in the card's payment category (out of Ready to Assign) so paying it off nets to zero
+    opening_cash = 0.0
+    opening_card = defaultdict(float)
+    for acc, (atype, amt) in opening_balances(conn, start).items():
+        if atype == "credit" and acc in card_cat and amt < 0:
+            opening_card[card_cat[acc]] += -amt
+        opening_cash += amt
+    if opening_cash or opening_card:
+        income[start] += opening_cash
     cards_by_cat = defaultdict(set)
     for (m, c, acc) in list(card_out) + list(card_in):
         cards_by_cat[c].add(acc)
-    first = min(months | {through})
-    out = {"cells": {}, "cash_over": defaultdict(float), "income": income, "assigned": assigned}
+    first = max(start, min(months | {through})) if through >= start else through
+    out = {"cells": {}, "cash_over": defaultdict(float), "income": income, "assigned": assigned, "start": start,
+           "opening": r2(opening_cash), "opening_card": r2(sum(opening_card.values()))}
     carry = defaultdict(float)
+    for cid, amt in opening_card.items():
+        carry[cid] += amt
     m = first
     while m <= through:
         cc_act = defaultdict(float)
@@ -139,6 +184,7 @@ def plan(conn: sqlite3.Connection, month: str) -> dict:
 
     from .schedule import due_by_category
     due = due_by_category(conn, month)
+    reserve_total = release_total = 0.0
     groups_out = []
     auto_totals = defaultdict(float)
     for g in conn.execute("SELECT * FROM groups ORDER BY sort, id").fetchall():
@@ -164,7 +210,11 @@ def plan(conn: sqlite3.Connection, month: str) -> dict:
             auto = {"underfunded": cell["assigned"] + need, "assigned_last": assigned[(prev, cid)], "spent_last": spent(prev, cid),
                     "avg_assigned": sum(assigned[(m, cid)] for m in last3) / 3, "avg_spent": sum(spent(m, cid) for m in last3) / 3,
                     "reset_available": cell["assigned"] - max(av, 0.0), "reset_assigned": 0.0}
-            if c["kind"] == "budget" and not c["hidden"]:
+            if c["reserve"]:
+                auto = {k: cell["assigned"] for k in auto}
+                reserve_total += max(av, 0.0)
+                release_total += reserve_release_amount(c, None)
+            elif c["kind"] == "budget" and not c["hidden"]:
                 auto_totals["underfunded"] += need
                 for k in ("assigned_last", "spent_last", "avg_assigned", "avg_spent"):
                     auto_totals[k] += auto[k]
@@ -174,6 +224,7 @@ def plan(conn: sqlite3.Connection, month: str) -> dict:
                          "assigned": r2(cell["assigned"]), "activity": r2(cell["activity"]), "available": r2(av),
                          "needed": r2(need), "progress": progress, "status": status, "overfunded": overfunded,
                          "snoozed": snoozed, "note": c["note"] or "",
+                         "reserve": bool(c["reserve"]), "release_amount": c["release_amount"], "release_mode": c["release_mode"],
                          "upcoming": r2(due.get(cid, 0.0)), "upcoming_short": r2(max(0.0, due.get(cid, 0.0) - max(av, 0.0))), "account_id": c["account_id"],
                          "target": {"type": c["target_type"], "amount": c["target_amount"], "date": c["target_date"]} if c["target_type"] else None,
                          "auto": {k: r2(v) for k, v in auto.items()}})
@@ -183,7 +234,8 @@ def plan(conn: sqlite3.Connection, month: str) -> dict:
                            "system": bool(g["system"]), "categories": rows,
                            "assigned": r2(sum(x["assigned"] for x in rows)), "activity": r2(sum(x["activity"] for x in rows)),
                            "available": r2(sum(x["available"] for x in rows))})
-    income_this = data["income"].get(month, 0.0)
+    starting = data["opening"] if month == data["start"] else 0.0
+    income_this = data["income"].get(month, 0.0) - starting
     assigned_this = sum(v for (m, _), v in assigned.items() if m == month)
     assigned_future = sum(v for (m, _), v in assigned.items() if m > month)
     over_last = data["cash_over"].get(prev, 0.0)
@@ -191,8 +243,11 @@ def plan(conn: sqlite3.Connection, month: str) -> dict:
     uncategorized = conn.execute(f"SELECT COUNT(*) FROM {TX_JOIN} WHERE {ON_BUDGET} AND ({EFFECTIVE} IS NULL OR "
                                  "(t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL))").fetchone()[0]
     return {"month": month, "ready_to_assign": r2(rta), "groups": groups_out, "uncategorized": uncategorized,
-            "age_of_money": age_of_money(conn),
-            "summary": {"left_over": r2(rta - income_this + assigned_this + assigned_future + over_last), "income": r2(income_this),
+            "age_of_money": age_of_money(conn), "start": data["start"],
+            "opening": data["opening"], "opening_card": data["opening_card"],
+            "runway": _runway(month, reserve_total, release_total, auto_totals["avg_spent"]) if reserve_total or release_total else None,
+            "summary": {"left_over": r2(rta - income_this - starting + assigned_this + assigned_future + over_last), "income": r2(income_this),
+                        "starting": r2(starting),
                         "assigned": r2(assigned_this), "assigned_future": r2(assigned_future), "overspent_last": r2(over_last)},
             "auto_totals": {k: r2(v) for k, v in auto_totals.items()}, "note": note["note"] if note else "",
             "can_undo": bool(conn.execute("SELECT 1 FROM moves WHERE undone = 0 LIMIT 1").fetchone()),
@@ -201,11 +256,15 @@ def plan(conn: sqlite3.Connection, month: str) -> dict:
 
 def age_of_money(conn: sqlite3.Connection, last: int = 10) -> int | None:
     """YNAB-style: how many days old the dollars in your last few outflows were (first in, first out)."""
+    start = budget_start(conn)
     rows = conn.execute(
         f"SELECT t.date, t.amount, c.kind FROM {TX_JOIN} JOIN accounts a ON a.id = t.account_id "
         f"LEFT JOIN categories c ON c.id = {EFFECTIVE} WHERE a.tracking = 0 AND COALESCE(c.kind, 'budget') != 'transfer' "
-        "AND COALESCE(t.status, 'posted') != 'pending' ORDER BY t.date, t.amount DESC").fetchall()
+        "AND COALESCE(t.status, 'posted') != 'pending' AND t.date >= ? ORDER BY t.date, t.amount DESC", (start + "-01",)).fetchall()
     inflows: list[list] = []  # [date, remaining]
+    opening = sum(amt for _, amt in opening_balances(conn, start).values())
+    if opening > 0:
+        inflows.append([date.fromisoformat(start + "-01"), opening])
     ages: list[tuple[float, float]] = []  # (age in days, amount)
     i = 0
     for r in rows:
@@ -227,6 +286,48 @@ def age_of_money(conn: sqlite3.Connection, last: int = 10) -> int | None:
         return None
     recent = ages[-last:]
     return round(sum(a * w for a, w in recent) / sum(w for _, w in recent))
+
+
+def _runway(month: str, balance: float, release: float, avg_spent: float) -> dict:
+    """How long the piggy bank lasts: by the monthly release if set, else by average spending."""
+    burn = release or avg_spent
+    months = balance / burn if burn > 0.004 else None
+    return {"balance": r2(balance), "release": r2(release), "avg_spent": r2(avg_spent), "burn": r2(burn),
+            "months": round(months, 1) if months is not None else None,
+            "until": add_months(month, int(months)) if months is not None else None}
+
+
+def reserve_release_amount(c, avg_spent: float | None) -> float:
+    """What a piggy bank releases each month: a fixed amount, or average spending when that is known."""
+    if c["release_mode"] == "avg_spent" and avg_spent is not None:
+        return max(0.0, avg_spent)
+    return max(0.0, c["release_amount"] or 0.0)
+
+
+def release_reserves(conn: sqlite3.Connection, month: str | None = None) -> float:
+    """Once a month, move each piggy bank's release into Ready to Assign (undoable, and you can change it after)."""
+    month = month or this_month()
+    if month < budget_start(conn):
+        return 0.0
+    cats = conn.execute("SELECT * FROM categories WHERE reserve = 1").fetchall()
+    todo = [c for c in cats if not conn.execute("SELECT 1 FROM reserve_releases WHERE month = ? AND category_id = ?",
+                                                (month, c["id"])).fetchone()]
+    if not todo:
+        return 0.0
+    p = plan(conn, month)
+    avg = p["auto_totals"].get("avg_spent", 0.0)
+    avail = {c["id"]: c["available"] for g in p["groups"] for c in g["categories"]}
+    total, changes = 0.0, []
+    for c in todo:
+        amt = r2(min(reserve_release_amount(c, avg), max(0.0, avail.get(c["id"], 0.0))))
+        conn.execute("INSERT INTO reserve_releases VALUES (?, ?, ?)", (month, c["id"], amt))
+        if amt > 0:
+            changes.append((month, c["id"], get_assigned(conn, month, c["id"]) - amt))
+            total += amt
+    if changes:
+        apply_changes(conn, "Piggy bank release", changes)
+    conn.commit()
+    return total
 
 
 def _target(c, month: str, assigned: float, available: float, start: float) -> tuple[float, float]:
@@ -303,7 +404,7 @@ def auto_assign(conn: sqlite3.Connection, month: str, mode: str = "underfunded",
     changes = []
     for g in plan(conn, month)["groups"]:
         for c in g["categories"]:
-            if c["kind"] != "budget" or c["hidden"] or (ids and c["id"] not in ids):
+            if c["kind"] != "budget" or c["hidden"] or c["reserve"] or (ids and c["id"] not in ids):
                 continue
             changes.append((month, c["id"], c["auto"][mode]))
     return apply_changes(conn, AUTO_LABELS[mode], changes)

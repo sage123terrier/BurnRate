@@ -69,6 +69,18 @@ class PayeeBody(BaseModel):
     name: str = Field(max_length=80)
 
 
+class PiggyBody(BaseModel):
+    name: str = Field(default="Internship Piggy Bank", min_length=1, max_length=60)
+    amount: float = Field(default=0, ge=0, le=1e9)
+    release_amount: float | None = Field(default=None, ge=0, le=1e9)
+    release_mode: str = "fixed"
+
+
+class PiggyEditBody(BaseModel):
+    release_amount: float | None = Field(default=None, ge=0, le=1e9)
+    release_mode: str = "fixed"
+
+
 class AmountBody(BaseModel):
     amount: float = Field(ge=-1e9, le=1e9)
 
@@ -367,6 +379,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
 
     @app.get("/api/plan", dependencies=auth)
     def get_plan(month: str | None = None):
+        budget.release_reserves(conn)
         return budget.plan(conn, month_param(month))
 
     @app.put("/api/plan/{month}/{cid}", dependencies=auth)
@@ -388,6 +401,43 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         return budget.plan(conn, month_param(month))
+
+    # ---------- piggy bank (a reserve that pays you a monthly allowance) ----------
+    @app.post("/api/piggy", dependencies=auth)
+    def add_piggy(body: PiggyBody):
+        if body.release_mode not in ("fixed", "avg_spent"):
+            raise HTTPException(400, "Unknown release option")
+        g = conn.execute("SELECT id FROM groups WHERE name = 'Savings' AND system = 0").fetchone()
+        gid = g["id"] if g else conn.execute("INSERT INTO groups (name, sort) VALUES ('Savings', -1)").lastrowid
+        cid = conn.execute("INSERT INTO categories (group_id, name, kind, reserve, release_amount, release_mode) "
+                           "VALUES (?, ?, 'budget', 1, ?, ?)", (gid, body.name.strip(), body.release_amount, body.release_mode)).lastrowid
+        m = budget.this_month()
+        # this month's allowance comes out of what you put in, so mark it released now
+        conn.execute("INSERT INTO reserve_releases VALUES (?, ?, 0)", (m, cid))
+        conn.commit()
+        if body.amount:
+            budget.move(conn, m, None, cid, body.amount)
+        return budget.plan(conn, m)
+
+    @app.put("/api/piggy/{cid}", dependencies=auth)
+    def edit_piggy(cid: int, body: PiggyEditBody):
+        if body.release_mode not in ("fixed", "avg_spent"):
+            raise HTTPException(400, "Unknown release option")
+        conn.execute("UPDATE categories SET release_amount = ?, release_mode = ? WHERE id = ? AND reserve = 1",
+                     (body.release_amount, body.release_mode, cid))
+        conn.commit()
+        return {"ok": True}
+
+    @app.post("/api/piggy/{cid}/skip", dependencies=auth)
+    def skip_piggy(cid: int):
+        """Put this month's release back in the piggy bank."""
+        m = budget.this_month()
+        r = conn.execute("SELECT amount FROM reserve_releases WHERE month = ? AND category_id = ?", (m, cid)).fetchone()
+        if r and r["amount"]:
+            budget.apply_changes(conn, "Skipped piggy bank release", [(m, cid, budget.get_assigned(conn, m, cid) + r["amount"])])
+            conn.execute("UPDATE reserve_releases SET amount = 0 WHERE month = ? AND category_id = ?", (m, cid))
+            conn.commit()
+        return budget.plan(conn, m)
 
     # ---------- payees and rules ----------
     @app.get("/api/rules", dependencies=auth)
@@ -742,7 +792,16 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     def put_settings(body: dict):
         if body.get("notify") not in (None, "unsure", "all", "off") or body.get("sync_hours") not in (None, 1, 3, 6, 12):
             raise HTTPException(400, "Bad setting")
-        for key in ("accent", "positive", "glow", "bars", "notify", "sync_hours"):
+        if "budget_start" in body:
+            v = body["budget_start"]
+            if v is not None and not (isinstance(v, str) and len(v) == 7 and v[4] == "-" and v[:4].isdigit() and v[5:].isdigit()
+                                      and 1 <= int(v[5:]) <= 12):
+                raise HTTPException(400, "Bad start month")
+            if v is None:
+                conn.execute("DELETE FROM settings WHERE key = 'budget_start'")
+        for key in ("accent", "positive", "glow", "bars", "notify", "sync_hours", "budget_start"):
+            if key == "budget_start" and body.get(key) is None:
+                continue
             if key in body:
                 conn.execute("INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                              (key, json.dumps(body[key])))

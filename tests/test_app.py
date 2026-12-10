@@ -551,3 +551,42 @@ def test_age_of_money(env):
     client.post("/api/transactions", headers=H, json={"date": prev + "-11", "payee": "Food", "amount": -50, "category_id": ids["Groceries"]})
     client.post("/api/transactions", headers=H, json={"date": prev + "-21", "payee": "Food", "amount": -50, "category_id": ids["Groceries"]})
     assert client.get(f"/api/plan?month={m}").json()["age_of_money"] == 15
+
+
+def test_opening_balance_start_month_and_piggy_bank(env):
+    client, *_ = env
+    login(client)
+    m = month()
+    prev = budget.add_months(m, -1)
+    ids = cat_ids(client)
+    # an account that already held $5,000 before last month's $300 of spending
+    acct = client.post("/api/accounts", headers=H, json={"name": "Checking"}).json()["id"]
+    client.post("/api/transactions", headers=H, json={"account_id": acct, "date": prev + "-01", "payee": "Before", "amount": 5000,
+                                                       "category_id": ids["Ready to Assign"]})
+    client.post("/api/transactions", headers=H, json={"account_id": acct, "date": prev + "-10", "payee": "Food", "amount": -300,
+                                                       "category_id": ids["Groceries"]})
+    p = client.get(f"/api/plan?month={m}").json()
+    assert p["ready_to_assign"] == 4700                      # old overspending already comes out
+    # fresh start this month: the $4,700 you have now is the starting balance, last month is ignored
+    client.put("/api/settings", headers=H, json={"budget_start": m})
+    p = client.get(f"/api/plan?month={m}").json()
+    assert p["ready_to_assign"] == 4700 and p["opening"] == 4700 and p["start"] == m
+    assert client.put("/api/settings", headers=H, json={"budget_start": "2026-13"}).status_code == 400
+    # piggy bank: hold $4,000 back, release $1,000 a month
+    p = client.post("/api/piggy", headers=H, json={"amount": 4000, "release_amount": 1000}).json()
+    assert p["ready_to_assign"] == 700 and p["runway"]["months"] == 4.0
+    piggy = next(c for g in p["groups"] for c in g["categories"] if c["reserve"])
+    assert piggy["name"] == "Internship Piggy Bank" and piggy["available"] == 4000
+    # this month is already counted; next month releases on its own
+    nxt = budget.add_months(m, 1)
+    from app import db as dbmod
+    conn = dbmod.connect(env[2].db_path)
+    assert budget.release_reserves(conn, nxt) == 1000
+    assert budget.release_reserves(conn, nxt) == 0                     # only once a month
+    p = budget.plan(conn, nxt)
+    piggy = next(c for g in p["groups"] for c in g["categories"] if c["reserve"])
+    assert piggy["available"] == 3000 and p["ready_to_assign"] == 1700
+    # auto-assign never touches the piggy bank
+    budget.auto_assign(conn, nxt, "reset_available")
+    piggy = next(c for g in budget.plan(conn, nxt)["groups"] for c in g["categories"] if c["reserve"])
+    assert piggy["available"] == 3000

@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scheduled (
   id INTEGER PRIMARY KEY, payee TEXT NOT NULL, amount REAL NOT NULL, category_id INTEGER REFERENCES categories(id),
   next_date TEXT NOT NULL, frequency TEXT NOT NULL DEFAULT 'monthly', memo TEXT);
+CREATE TABLE IF NOT EXISTS reserve_releases (
+  month TEXT NOT NULL, category_id INTEGER NOT NULL REFERENCES categories(id), amount REAL NOT NULL, PRIMARY KEY (month, category_id));
 CREATE TABLE IF NOT EXISTS payee_names (merchant TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS month_notes (month TEXT PRIMARY KEY, note TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS moves (                  -- assignment history for undo/redo and "Recent moves"
@@ -44,7 +46,8 @@ CREATE TABLE IF NOT EXISTS moves (                  -- assignment history for un
 
 # Columns added after the first release; added in place so existing databases keep their data.
 MIGRATIONS = {
-    "categories": [("note", "TEXT"), ("snoozed", "TEXT"), ("account_id", "TEXT")],
+    "categories": [("note", "TEXT"), ("snoozed", "TEXT"), ("account_id", "TEXT"), ("reserve", "INTEGER NOT NULL DEFAULT 0"),
+                   ("release_amount", "REAL"), ("release_mode", "TEXT")],
     "groups": [("collapsed", "INTEGER NOT NULL DEFAULT 0"), ("system", "INTEGER NOT NULL DEFAULT 0")],
     "accounts": [("nickname", "TEXT"), ("tracking", "INTEGER NOT NULL DEFAULT 0"), ("reconciled_at", "TEXT")],
     "transactions": [("needs_review", "INTEGER NOT NULL DEFAULT 0"), ("notified", "INTEGER NOT NULL DEFAULT 1"),

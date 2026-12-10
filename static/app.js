@@ -285,6 +285,7 @@ function planRow(c, gid, idx = 0) {
   else if (c.status === "credit") sub = h("div", { class: "sub warn" }, "Overspent on credit. Adds to your card balance.");
   else if (c.needed > 0) sub = h("div", { class: "sub warn" }, `${money(c.needed)} more needed`);
   else if (c.upcoming_short > 0) sub = h("div", { class: "sub warn" }, `${money(c.upcoming)} due this month, ${money(c.upcoming_short)} short`);
+  else if (c.reserve) sub = h("div", { class: "sub muted" }, "🐷 Piggy bank" + (c.release_mode === "avg_spent" ? " · pays your average spending" : c.release_amount ? ` · pays ${money(c.release_amount)}/mo` : ""));
   else if (c.snoozed) sub = h("div", { class: "sub muted" }, "Target snoozed this month");
   else if (t && t.type === "by_date") sub = h("div", { class: "sub muted" }, `${money(c.available)} of ${money(t.amount)} by ${monthName(t.date.slice(0, 7))}`);
   const barColor = c.status === "over" ? "var(--over)" : c.needed > 0 || c.status === "credit" ? "var(--warn)" : "var(--pos)";
@@ -299,6 +300,7 @@ function planRow(c, gid, idx = 0) {
   const spent = Math.max(0, -c.activity), pool = spent + Math.max(0, c.available);
   let cap, capCls = "muted";
   if (c.kind === "ccpay") cap = c.available > 0 ? "Set aside for your next payment" : "Nothing set aside yet";
+  else if (c.reserve) cap = c.release_mode === "avg_spent" ? "Piggy bank · pays out your average spending monthly" : `Piggy bank · pays out ${money(c.release_amount || 0)} monthly`;
   else if (c.status === "over") { cap = `Overspent by ${money(-c.available)}`; capCls = "over"; }
   else if (c.status === "credit") { cap = `Overspent on credit by ${money(-c.available)}`; capCls = "warn"; }
   else if (c.needed > 0) { cap = `${money(c.needed)} more needed` + (spent ? ` · spent ${money(spent)}` : ""); capCls = "warn"; }
@@ -364,11 +366,13 @@ function summaryContent(sel = []) {
       sel.length ? h("button", { class: "tabb", onclick: () => { state.selected.clear(); drawPlan(); } }, "Clear") : null),
     sel.length ? null : h("div", { class: "box" },
       h("div", { class: "line" }, h("span", {}, `Left over from ${monthName(addMonths(state.month, -1), "mon")}`), h("span", {}, money(sm.left_over))),
+      sm.starting ? h("div", { class: "line" }, h("span", {}, "Starting balance"), h("span", {}, money(sm.starting))) : null,
       h("div", { class: "line" }, h("span", {}, "Income this month"), h("span", {}, money(sm.income))),
       h("div", { class: "line" }, h("span", {}, "Assigned this month"), h("span", {}, money(-sm.assigned))),
       sm.assigned_future ? h("div", { class: "line" }, h("span", {}, "Assigned in future months"), h("span", {}, money(-sm.assigned_future))) : null,
       sm.overspent_last ? h("div", { class: "line" }, h("span", {}, `Overspent in ${monthName(addMonths(state.month, -1), "mon")}`), h("span", { class: "over" }, money(-sm.overspent_last))) : null,
       h("div", { class: "line", style: "border-top:1px solid var(--line);border-radius:0;font-weight:600;color:var(--pos)" }, h("span", {}, "Ready to Assign"), h("span", {}, money(p.ready_to_assign)))),
+    sel.length ? null : runwayCard(p),
     h("div", {}, h("div", { class: "sec" }, "Auto-assign" + (sel.length ? " to selected" : "")),
       h("div", { class: "box" }, AUTO.map(([k, l]) => h("button", { class: "line", onclick: () => autoAssign(k, ids) }, h("span", {}, l), h("b", {}, k.startsWith("reset") ? "" : money(pick(k))))))),
     sel.length ? null : h("div", {}, h("label", { class: "lbl" }, "Notes"), note),
@@ -378,6 +382,57 @@ const autoAssign = run(async (mode, ids = null) => {
   state.plan = await api(`/api/plan/${state.month}/auto-assign`, "POST", { mode, ids });
   closeSheet(); drawPlan(); toast("Done.", "Undo", undo);
 });
+// ---------------------------------------------------------------- piggy bank + runway
+const piggyCats = () => allCats().filter((c) => c.reserve);
+function runwayCard(p) {
+  const piggies = piggyCats();
+  if (!piggies.length) return h("div", {}, h("div", { class: "sec" }, "Piggy bank"),
+    h("div", { class: "box" }, h("p", { class: "muted", style: "padding:10px 12px;margin:0" }, "Hold savings back and pay yourself a monthly allowance from it."),
+      h("button", { class: "line", onclick: piggySetupSheet }, h("span", {}, "Set up a piggy bank"), h("b", {}, "→"))));
+  const r = p.runway || {}, pig = piggies[0];
+  const left = r.months == null ? "No spending yet to measure" : `Lasts ${r.months} month${r.months === 1 ? "" : "s"}, until ${monthName(r.until)}`;
+  return h("div", {}, h("div", { class: "sec" }, pig.name),
+    h("div", { class: "box" },
+      h("div", { class: "line" }, h("span", {}, "In the piggy bank"), h("b", {}, money(r.balance || 0))),
+      h("div", { class: "line" }, h("span", {}, pig.release_mode === "avg_spent" ? "Allowance (your average spending)" : "Monthly allowance"), h("span", {}, money(r.burn || 0))),
+      h("div", { class: "line" }, h("span", {}, left), h("span", {}, "")),
+      h("button", { class: "line", onclick: () => piggyEditSheet(pig) }, h("span", {}, "Change allowance"), h("b", {}, "→")),
+      p.ready_to_assign > 0.004 ? h("button", { class: "line", onclick: run(async () => {
+        state.plan = await api(`/api/plan/${state.month}/move`, "POST", { from_id: null, to_id: pig.id, amount: p.ready_to_assign });
+        drawPlan(); closeSheet(); toast(`Added ${money(p.ready_to_assign)} to ${pig.name}.`, "Undo", undo);
+      }) }, h("span", {}, "Put Ready to Assign in the piggy bank"), h("b", {}, money(p.ready_to_assign))) : null,
+      state.month === todayMonth() ? h("button", { class: "line", onclick: run(async () => {
+        state.plan = await api(`/api/piggy/${pig.id}/skip`, "POST"); drawPlan(); closeSheet(); toast("This month's allowance went back in the piggy bank.");
+      }) }, h("span", {}, "Skip this month's allowance"), h("b", {}, "")) : null));
+}
+function piggySetupSheet() {
+  const p = state.plan;
+  const name = h("input", { class: "field", value: "Internship Piggy Bank", "aria-label": "Name" });
+  const amt = h("input", { class: "field num", inputmode: "decimal", placeholder: "How much to put in", value: p.ready_to_assign > 0 ? p.ready_to_assign.toFixed(2) : "" });
+  const mode = h("select", { class: "field" }, h("option", { value: "fixed" }, "Pay me a set amount each month"), h("option", { value: "avg_spent" }, "Pay me what I usually spend"));
+  const rel = h("input", { class: "field num", inputmode: "decimal", placeholder: "Monthly allowance", value: p.auto_totals.avg_spent ? Math.round(p.auto_totals.avg_spent) : "" });
+  mode.onchange = () => rel.classList.toggle("hidden", mode.value !== "fixed");
+  openSheet(sheetHead("Set up a piggy bank", "Money here stays out of Ready to Assign. On the 1st of each month your allowance moves into Ready to Assign."),
+    h("label", { class: "lbl" }, "Name"), name, h("label", { class: "lbl" }, "Starting amount (from Ready to Assign)"), amt,
+    h("label", { class: "lbl" }, "Allowance"), mode, rel,
+    h("button", { class: "btn primary wide", onclick: run(async () => {
+      state.plan = await api("/api/piggy", "POST", { name: name.value.trim() || "Internship Piggy Bank", amount: Math.max(0, parseMoney(amt.value)),
+        release_amount: mode.value === "fixed" ? Math.max(0, parseMoney(rel.value)) : null, release_mode: mode.value });
+      await loadCats(); closeSheet(); drawPlan(); toast("Piggy bank ready. This month is already funded; your first allowance arrives next month.");
+    }) }, "Create piggy bank"));
+}
+function piggyEditSheet(pig) {
+  const mode = h("select", { class: "field" }, h("option", { value: "fixed", selected: pig.release_mode !== "avg_spent" }, "Pay me a set amount each month"),
+    h("option", { value: "avg_spent", selected: pig.release_mode === "avg_spent" }, "Pay me what I usually spend"));
+  const rel = h("input", { class: "field num", inputmode: "decimal", placeholder: "Monthly allowance", value: pig.release_amount ?? "" });
+  const sync = () => rel.classList.toggle("hidden", mode.value !== "fixed"); mode.onchange = sync; sync();
+  openSheet(sheetHead(`${pig.name} allowance`, "Takes effect from next month's release."), mode, rel,
+    h("button", { class: "btn primary wide", onclick: run(async () => {
+      await api(`/api/piggy/${pig.id}`, "PUT", { release_amount: mode.value === "fixed" ? Math.max(0, parseMoney(rel.value)) : null, release_mode: mode.value });
+      await loadCats(); await refreshPlan(); closeSheet(); drawPlan(); toast("Allowance saved.");
+    }) }, "Save"));
+}
+
 function summarySheet() { openSheet(sheetHead(`${monthName(state.month, "long")}`), summaryContent()); }
 const movesSheet = run(async () => {
   const moves = await api("/api/moves");
@@ -887,6 +942,11 @@ const viewSettings = run(async () => {
               await api(`/api/items/${encodeURIComponent(it.id)}`, "DELETE"); viewSettings();
             }) }, "Remove")))),
         h("button", { class: "btn primary wide", style: "margin-top:12px", onclick: () => openPlaid() }, "+ Link a bank")),
+      h("section", { class: "card" }, h("div", { class: "sec" }, "Budget start"),
+        h("p", { class: "muted" }, "Months before this are left out of the plan. What your accounts held on the 1st becomes your starting balance in Ready to Assign. Transactions and reports keep all history."),
+        h("input", { class: "field", type: "month", value: cfg.budget_start || "", "aria-label": "Start budget from",
+          onchange: run(async (e) => { await api("/api/settings", "PUT", { budget_start: e.target.value || null }); cfg.budget_start = e.target.value || null; state.plan = null; toast(e.target.value ? `Budget now starts ${monthName(e.target.value, "long")}.` : "Budget starts with your first transaction."); }) }),
+        cfg.budget_start ? null : h("p", { class: "muted", style: "font-size:12px" }, "Not set: starts with your first transaction.")),
       h("section", { class: "card" }, h("div", { class: "sec" }, "Manual & tracking accounts"),
         h("p", { class: "muted" }, "Cash, Venmo, or anything your bank link misses. Loans and investments are tracked for net worth but stay out of the budget."),
         accounts.filter((a) => !a.item_id && a.id !== "manual").map((a) => h("div", { class: "li" },
