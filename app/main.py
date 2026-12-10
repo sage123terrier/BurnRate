@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import budget, notify, schedule
+from . import budget, notify, schedule, ynab_import
 from . import db as dbmod
 from .budget import r2
 from .config import ROOT, Settings, load_settings
@@ -160,6 +160,26 @@ class ReconcileBody(BaseModel):
     adjust: bool = False
 
 
+class OwedPart(BaseModel):
+    person: str = Field(min_length=1, max_length=40)
+    amount: float = Field(gt=0, le=1e9)
+
+
+class OwedBody(BaseModel):
+    owed: list[OwedPart]
+
+
+class SettleBody(BaseModel):
+    ids: list[int]
+    tx_id: str | None = None
+
+
+class YnabImportBody(BaseModel):
+    register_csv: str | None = Field(default=None, max_length=30_000_000)
+    plan_csv: str | None = Field(default=None, max_length=30_000_000)
+    apply: bool = False
+
+
 class NewTxBody(BaseModel):
     account_id: str = "manual"
     date: date
@@ -196,6 +216,14 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         last = asyncio.get_running_loop().time()
         while True:
             await asyncio.sleep(60)
+            try:
+                if notify.digest_due(conn, setting("digest", True)):
+                    conn.execute("INSERT INTO settings VALUES ('digest_last', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                                 (json.dumps(date.today().isoformat()),))
+                    conn.commit()
+                    await asyncio.to_thread(notify.send_digest, conn)
+            except Exception:
+                log.exception("Weekly summary failed")
             hours = float(setting("sync_hours", settings.sync_interval_hours) or settings.sync_interval_hours)
             if asyncio.get_running_loop().time() - last < hours * 3600:
                 continue
@@ -746,8 +774,99 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
 
     @app.delete("/api/transactions/{tx_id}/split", dependencies=auth)
     def unsplit_transaction(tx_id: str):
+        conn.execute("DELETE FROM ious WHERE tx_id IN (SELECT id FROM transactions WHERE split_of = ?)", (tx_id,))
         conn.execute("DELETE FROM transactions WHERE split_of = ?", (tx_id,))
         conn.execute("UPDATE transactions SET is_split = 0 WHERE id = ?", (tx_id,))
+        conn.commit()
+        return {"ok": True}
+
+    # ---------- friends owe me (reimbursements) ----------
+    @app.post("/api/transactions/{tx_id}/owed", dependencies=auth)
+    def mark_owed(tx_id: str, body: OwedBody):
+        """You paid for friends: split their share off into "Owed to me" until they pay you back."""
+        t = conn.execute(f"SELECT t.amount, t.split_of, t.is_split, {budget.EFFECTIVE} AS cid, c.kind FROM {budget.TX_JOIN} "
+                         f"LEFT JOIN categories c ON c.id = {budget.EFFECTIVE} WHERE t.id = ?", (tx_id,)).fetchone()
+        if t is None:
+            raise HTTPException(404, "Transaction not found")
+        if t["split_of"]:
+            raise HTTPException(400, "Undo the split first, then mark what friends owe")
+        if t["amount"] >= 0:
+            raise HTTPException(400, "Only charges you paid can be owed back")
+        owed = sum(p.amount for p in body.owed)
+        if not body.owed or owed > -t["amount"] + 0.005:
+            raise HTTPException(400, "Friends can't owe more than the charge")
+        if t["cid"] is None or t["kind"] not in ("budget",):
+            raise HTTPException(400, "Give the charge a category first")
+        iou = budget.iou_category(conn)
+        parts = ([SplitPart(category_id=t["cid"], amount=r2(t["amount"] + owed))] if -t["amount"] - owed > 0.005 else [])
+        parts += [SplitPart(category_id=iou, amount=-p.amount, memo=f"Owed by {p.person.strip()}") for p in body.owed]
+        if len(parts) == 1:  # friends owe the whole thing: no split needed
+            conn.execute("UPDATE transactions SET category_id = ?, needs_review = 0 WHERE id = ?", (iou, tx_id))
+            conn.execute("INSERT INTO ious (tx_id, person, amount, back_to) VALUES (?, ?, ?, ?)",
+                         (tx_id, body.owed[0].person.strip(), r2(body.owed[0].amount), t["cid"]))
+        else:
+            split_transaction(tx_id, SplitBody(parts=parts))
+            first = 1 if parts[0].category_id != iou else 0
+            for i, p in enumerate(body.owed):
+                conn.execute("INSERT INTO ious (tx_id, person, amount, back_to) VALUES (?, ?, ?, ?)",
+                             (f"{tx_id}~{i + first}", p.person.strip(), r2(p.amount), t["cid"]))
+        conn.commit()
+        return {"ok": True}
+
+    @app.get("/api/ious", dependencies=auth)
+    def list_ious():
+        rows = [dict(r) for r in conn.execute(
+            "SELECT i.*, t.date, t.merchant, pn.name AS payee_name FROM ious i LEFT JOIN transactions t ON t.id = i.tx_id "
+            "LEFT JOIN payee_names pn ON pn.merchant = t.merchant "
+            "WHERE i.settled_at IS NULL OR i.settled_at >= datetime('now', '-60 days') ORDER BY i.settled_at IS NOT NULL, t.date DESC")]
+        open_ = [r for r in rows if not r["settled_at"]]
+        # deposits that could be a friend paying you back: money in, not yet used, after the oldest open IOU
+        since = min((r["date"] for r in open_ if r["date"]), default=None)
+        candidates = []
+        if since:
+            candidates = [dict(r) for r in conn.execute(
+                f"SELECT t.id, t.date, t.merchant, t.description, t.amount, pn.name AS payee_name FROM {budget.TX_JOIN} "
+                "LEFT JOIN payee_names pn ON pn.merchant = t.merchant LEFT JOIN categories c ON c.id = "
+                f"{budget.EFFECTIVE} WHERE t.amount > 0 AND t.date >= ? AND COALESCE(c.kind, '') != 'iou' "
+                "AND t.id NOT IN (SELECT settled_tx FROM ious WHERE settled_tx IS NOT NULL) ORDER BY t.date DESC LIMIT 50", (since,))]
+        people: dict[str, float] = {}
+        for r in open_:
+            people[r["person"]] = r2(people.get(r["person"], 0) + r["amount"])
+        return {"open": open_, "settled": [r for r in rows if r["settled_at"]], "people": people,
+                "total": r2(sum(people.values())), "candidates": candidates}
+
+    @app.post("/api/ious/settle", dependencies=auth)
+    def settle_ious(body: SettleBody):
+        rows = conn.execute(f"SELECT * FROM ious WHERE settled_at IS NULL AND id IN ({','.join('?' * len(body.ids))})", body.ids).fetchall()
+        if not rows or len(rows) != len(set(body.ids)):
+            raise HTTPException(400, "Pick what was paid back")
+        total = r2(sum(r["amount"] for r in rows))
+        if body.tx_id:
+            t = conn.execute("SELECT amount FROM transactions WHERE id = ? AND is_split = 0", (body.tx_id,)).fetchone()
+            if t is None or t["amount"] <= 0:
+                raise HTTPException(400, "Pick a deposit")
+            iou = budget.iou_category(conn)
+            if abs(t["amount"] - total) < 0.005:
+                conn.execute("UPDATE transactions SET category_id = ?, needs_review = 0 WHERE id = ?", (iou, body.tx_id))
+            elif t["amount"] > total:  # paid back plus something else: the extra goes to Ready to Assign
+                rta = conn.execute("SELECT id FROM categories WHERE kind = 'income' ORDER BY id LIMIT 1").fetchone()["id"]
+                split_transaction(body.tx_id, SplitBody(parts=[SplitPart(category_id=iou, amount=total, memo="Paid back"),
+                                                               SplitPart(category_id=rta, amount=r2(t["amount"] - total))]))
+            else:
+                raise HTTPException(400, f"That deposit is less than the {total:.2f} owed; pick fewer IOUs")
+        conn.execute(f"UPDATE ious SET settled_at = datetime('now'), settled_tx = ? WHERE id IN ({','.join('?' * len(rows))})",
+                     [body.tx_id] + [r["id"] for r in rows])
+        conn.commit()
+        return {"ok": True}
+
+    @app.delete("/api/ious/{iid}", dependencies=auth)
+    def cancel_iou(iid: int):
+        """They don't owe you after all: their share goes back to the charge's category as your spending."""
+        r = conn.execute("SELECT * FROM ious WHERE id = ?", (iid,)).fetchone()
+        if r is None:
+            raise HTTPException(404, "Not found")
+        conn.execute("UPDATE transactions SET category_id = ? WHERE id = ?", (r["back_to"], r["tx_id"]))
+        conn.execute("DELETE FROM ious WHERE id = ?", (iid,))
         conn.commit()
         return {"ok": True}
 
@@ -774,6 +893,27 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     def get_reports(span: str = "year"):
         return budget.reports(conn, span if span in ("month", "year", "all") else "year")
 
+    @app.post("/api/import/ynab", dependencies=auth)
+    def import_ynab(body: YnabImportBody):
+        if not body.register_csv and not body.plan_csv:
+            raise HTTPException(400, "Choose the Register and/or Plan CSV from your YNAB export")
+        try:
+            return ynab_import.run(conn, body.register_csv, body.plan_csv, body.apply)
+        except (ValueError, KeyError) as exc:
+            conn.rollback()
+            raise HTTPException(400, f"Couldn't read that file: {exc}")
+
+    @app.get("/api/digest", dependencies=auth)
+    def get_digest():
+        return notify.digest(conn)
+
+    @app.post("/api/digest/send", dependencies=auth)
+    def send_digest_now():
+        if not notify.available():
+            return {"ok": False, "detail": notify.test()["detail"]}
+        ok = notify.send_digest(conn)
+        return {"ok": ok, "detail": "Sent. Check your notifications." if ok else "Couldn't send the summary."}
+
     @app.post("/api/notify/test", dependencies=auth)
     def notify_test():
         return notify.test()
@@ -794,6 +934,8 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     def put_settings(body: dict):
         if body.get("notify") not in (None, "unsure", "all", "off") or body.get("sync_hours") not in (None, 1, 3, 6, 12):
             raise HTTPException(400, "Bad setting")
+        if "digest" in body and not isinstance(body["digest"], bool):
+            raise HTTPException(400, "Bad setting")
         if "budget_start" in body:
             v = body["budget_start"]
             if v is not None and not (isinstance(v, str) and len(v) == 7 and v[4] == "-" and v[:4].isdigit() and v[5:].isdigit()
@@ -801,7 +943,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
                 raise HTTPException(400, "Bad start month")
             if v is None:
                 conn.execute("DELETE FROM settings WHERE key = 'budget_start'")
-        for key in ("accent", "positive", "glow", "bars", "notify", "sync_hours", "budget_start"):
+        for key in ("accent", "positive", "glow", "bars", "notify", "sync_hours", "budget_start", "digest"):
             if key == "budget_start" and body.get(key) is None:
                 continue
             if key in body:

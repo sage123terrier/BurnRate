@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS scheduled (
   next_date TEXT NOT NULL, frequency TEXT NOT NULL DEFAULT 'monthly', memo TEXT);
 CREATE TABLE IF NOT EXISTS reserve_releases (
   month TEXT NOT NULL, category_id INTEGER NOT NULL REFERENCES categories(id), amount REAL NOT NULL, PRIMARY KEY (month, category_id));
+CREATE TABLE IF NOT EXISTS ious (                   -- money friends owe you, from a charge you paid
+  id INTEGER PRIMARY KEY, tx_id TEXT NOT NULL, person TEXT NOT NULL, amount REAL NOT NULL,
+  back_to INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')), settled_at TEXT, settled_tx TEXT);
 CREATE TABLE IF NOT EXISTS payee_names (merchant TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS month_notes (month TEXT PRIMARY KEY, note TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS moves (                  -- assignment history for undo/redo and "Recent moves"

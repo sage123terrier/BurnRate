@@ -41,6 +41,15 @@ def this_month() -> str:
 
 
 # ---------------------------------------------------------------- plan
+def iou_category(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT id FROM categories WHERE kind = 'iou'").fetchone()
+    if row:
+        return row["id"]
+    cid = conn.execute("INSERT INTO categories (name, kind) VALUES ('Owed to me', 'iou')").lastrowid
+    conn.commit()
+    return cid
+
+
 def setting(conn: sqlite3.Connection, key: str, default=None):
     import json
     row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
@@ -87,6 +96,12 @@ def _ledger(conn: sqlite3.Connection, start: str = "0000-00"):
         months.add(m)
         if r["kind"] == "income":
             income[m] += r["o"] + r["i"]
+        elif r["kind"] == "iou":
+            # money lent to friends leaves Ready to Assign; paying it back returns it.
+            # on a card, the lent part is set aside for the card payment like covered spending
+            income[m] += r["o"] + r["i"]
+            if credit:
+                payments[(m, r["acc"])] += r["o"] + r["i"]
         elif r["kind"] == "transfer":
             if credit:
                 payments[(m, r["acc"])] += r["i"]
@@ -244,6 +259,7 @@ def plan(conn: sqlite3.Connection, month: str) -> dict:
                                  "(t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL))").fetchone()[0]
     return {"month": month, "ready_to_assign": r2(rta), "groups": groups_out, "uncategorized": uncategorized,
             "age_of_money": age_of_money(conn), "start": data["start"],
+            "friends_owe": r2(conn.execute("SELECT COALESCE(SUM(amount), 0) FROM ious WHERE settled_at IS NULL").fetchone()[0]),
             "opening": data["opening"], "opening_card": data["opening_card"],
             "runway": _runway(month, reserve_total, release_total, auto_totals["avg_spent"]) if reserve_total or release_total else None,
             "summary": {"left_over": r2(rta - income_this - starting + assigned_this + assigned_future + over_last), "income": r2(income_this),

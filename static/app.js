@@ -374,6 +374,7 @@ function summaryContent(sel = []) {
       sm.assigned_future ? h("div", { class: "line" }, h("span", {}, "Assigned in future months"), h("span", {}, money(-sm.assigned_future))) : null,
       sm.overspent_last ? h("div", { class: "line" }, h("span", {}, `Overspent in ${monthName(addMonths(state.month, -1), "mon")}`), h("span", { class: "over" }, money(-sm.overspent_last))) : null,
       h("div", { class: "line", style: "border-top:1px solid var(--line);border-radius:0;font-weight:600;color:var(--pos)" }, h("span", {}, "Ready to Assign"), h("span", {}, money(p.ready_to_assign)))),
+    sel.length || !p.friends_owe ? null : h("div", { class: "box" }, h("button", { class: "line", onclick: iousSheet }, h("span", {}, "Friends owe you"), h("b", {}, money(p.friends_owe) + " →"))),
     sel.length ? null : runwayCard(p),
     h("div", {}, h("div", { class: "sec" }, "Auto-assign" + (sel.length ? " to selected" : "")),
       h("div", { class: "box" }, AUTO.map(([k, l]) => h("button", { class: "line", onclick: () => autoAssign(k, ids) }, h("span", {}, l), h("b", {}, k.startsWith("reset") ? "" : money(pick(k))))))),
@@ -384,6 +385,54 @@ const autoAssign = run(async (mode, ids = null) => {
   state.plan = await api(`/api/plan/${state.month}/auto-assign`, "POST", { mode, ids });
   closeSheet(); drawPlan(); toast("Done.", "Undo", undo);
 });
+// ---------------------------------------------------------------- friends owe me
+function owedSheet(t) {
+  const total = -t.amount, rows = h("div", {});
+  const left = h("div", { class: "sub" });
+  const update = () => { const owed = [...rows.querySelectorAll(".num")].reduce((a, i) => a + (parseMoney(i.value) || 0), 0);
+    left.textContent = owed > total + 0.005 ? `That's more than the ${money(total)} charge.` : `Your share: ${money(total - owed)}`; };
+  const addRow = (amt = "") => { rows.append(h("div", { class: "row2" }, h("input", { class: "field", placeholder: "Who (e.g. Sam)" }),
+    h("input", { class: "field num", inputmode: "decimal", placeholder: "Amount", value: amt, oninput: update }))); update(); };
+  const even = (n) => () => { rows.replaceChildren(); for (let i = 0; i < n - 1; i++) addRow((total / n).toFixed(2)); };
+  addRow();
+  openSheet(sheetHead(`Friends owe me: ${payeeOf(t)}`, `${shortDate(t.date)} · ${money(t.amount)}. Their share stays out of your spending and out of Ready to Assign until they pay you back.`),
+    h("div", { class: "row2" }, h("button", { class: "btn", onclick: even(2) }, "Split with 1 friend"), h("button", { class: "btn", onclick: even(3) }, "Split 3 ways")),
+    rows, left, h("button", { class: "btn wide", onclick: () => addRow() }, "Add another person"),
+    h("button", { class: "btn primary wide", onclick: run(async () => {
+      const owed = [...rows.children].map((r) => ({ person: r.querySelector("input").value.trim(), amount: parseMoney(r.querySelector(".num").value) })).filter((x) => x.person && x.amount > 0);
+      if (!owed.length) return toast("Add who owes you and how much.");
+      await api(`/api/transactions/${encodeURIComponent(t.id)}/owed`, "POST", { owed });
+      closeSheet(); viewTx(true); toast(`Tracking ${money(owed.reduce((a, x) => a + x.amount, 0))} owed to you.`);
+    }) }, "Save"));
+}
+const iousSheet = run(async () => {
+  const d = await api("/api/ious");
+  const picked = new Set();
+  const deposit = h("select", { class: "field" }, h("option", { value: "" }, "Paid in cash, or not in BurnRate"),
+    d.candidates.map((c) => h("option", { value: c.id }, `${shortDate(c.date)} · ${c.payee_name || titleCase(c.merchant)} · +${money(c.amount)}`)));
+  const sumLbl = h("b", {}, "");
+  const upd = () => { sumLbl.textContent = picked.size ? `Selected ${money(d.open.filter((i) => picked.has(i.id)).reduce((a, i) => a + i.amount, 0))}` : ""; };
+  const refresh = async () => { if (state.view === "plan") { await refreshPlan(); drawPlan(); } iousSheet(); };
+  openSheet(sheetHead("Friends owe me", d.total ? `${money(d.total)} outstanding` : "Nobody owes you anything right now"),
+    Object.keys(d.people).length ? h("div", { class: "box" }, Object.entries(d.people).map(([who, amt]) => h("div", { class: "line" }, h("span", {}, who), h("b", {}, money(amt))))) : null,
+    d.open.length ? h("label", { class: "lbl", style: "margin-top:10px" }, "Tick what was paid back") : h("p", { class: "muted" }, "Open a charge and tap \"Friends owe me for this…\" to start tracking."),
+    d.open.map((i) => h("div", { class: "li" },
+      h("label", { style: "display:flex;gap:10px;align-items:center;flex:1;min-width:0" },
+        h("input", { type: "checkbox", class: "cb", onchange: (e) => { e.target.checked ? picked.add(i.id) : picked.delete(i.id); upd(); } }),
+        h("span", {}, `${i.person} · ${money(i.amount)}`, h("div", { class: "muted", style: "font-size:12px" }, `${i.payee_name || titleCase(i.merchant || "")} · ${i.date ? shortDate(i.date) : ""}`))),
+      h("button", { class: "tabb", title: "They don't owe you after all", onclick: run(async () => {
+        if (!confirm(`Forget that ${i.person} owes ${money(i.amount)}? It becomes your own spending.`)) return;
+        await api(`/api/ious/${i.id}`, "DELETE"); await refresh(); }) }, "Forget"))),
+    d.open.length ? [h("label", { class: "lbl", style: "margin-top:10px" }, "Paid back with"), deposit, sumLbl,
+      h("button", { class: "btn primary wide", onclick: run(async () => {
+        if (!picked.size) return toast("Tick what was paid back.");
+        await api("/api/ious/settle", "POST", { ids: [...picked], tx_id: deposit.value || null });
+        toast("Marked paid back."); await refresh();
+      }) }, "Mark paid back")] : null,
+    d.settled.length ? [h("label", { class: "lbl", style: "margin-top:10px" }, "Paid back recently"),
+      d.settled.map((i) => h("div", { class: "line muted" }, h("span", {}, `${i.person} · ${i.payee_name || titleCase(i.merchant || "")}`), h("span", {}, money(i.amount))))] : null);
+});
+
 // ---------------------------------------------------------------- piggy bank + runway
 const piggyCats = () => allCats().filter((c) => c.reserve);
 function runwayCard(p) {
@@ -609,6 +658,7 @@ const viewTx = run(async (rowsOnly = false) => {
         Object.entries(RANGES).map(([k, l]) => h("option", { value: k, selected: f.range === k }, l))),
       unc.length ? h("button", { class: "btn alert", onclick: () => { f.filter = f.filter === "review" ? "all" : "review"; viewTx(); } }, f.filter === "review" ? "Show all" : `${unc.length} to review`) : null,
       unc.length ? h("button", { class: "btn primary", onclick: () => reviewQueue(unc) }, "Review one by one") : null,
+      h("button", { class: "btn", onclick: iousSheet }, "Friends owe me"),
       f.filter !== "all" && f.filter !== "review" ? h("button", { class: "btn", onclick: () => { f.filter = "all"; viewTx(); } }, "Clear filter ✕") : null,
       h("button", { class: "btn", onclick: run(async (e) => {
         const b = e.currentTarget; b.disabled = true; b.classList.add("spin"); b.lastChild.textContent = "Syncing…";
@@ -742,6 +792,7 @@ function pickerSheet(t, many = null) {
       await api(`/api/transactions/${encodeURIComponent(t.split_of)}/split`, "DELETE"); closeSheet(); viewTx(true); toast("Split removed.");
     }) }, "Undo split") : null,
     !many && !t.split_of ? h("button", { class: "btn wide", onclick: () => splitSheet(t) }, "Split across categories") : null,
+    !many && !t.split_of && t.amount < 0 && t.kind === "budget" ? h("button", { class: "btn wide", onclick: () => owedSheet(t) }, "Friends owe me for this…") : null,
     !many && t.manual ? h("button", { class: "btn danger wide", onclick: run(async () => { await api(`/api/transactions/${encodeURIComponent(t.id)}`, "DELETE"); closeSheet(); viewTx(); }) }, "Delete transaction") : null);
   setTimeout(() => search.focus(), 50);
 }
@@ -966,6 +1017,33 @@ const viewSettings = run(async () => {
             closeSheet(); viewSettings(); toast("Account added.");
           }) }, "Add account"));
         } }, "+ Add manual account")),
+      h("section", { class: "card" }, h("div", { class: "sec" }, "Import from YNAB"),
+        h("p", { class: "muted" }, "In YNAB: Budget menu → Export budget, then unzip it. Pick the Register CSV (your transactions) and the Plan CSV (what you assigned each month). BurnRate copies YNAB's categories onto matching transactions and brings in your assigned amounts. You'll see a preview first."),
+        h("input", { type: "file", accept: ".csv,text/csv", multiple: true, class: "field", "aria-label": "YNAB export files", onchange: run(async (e) => {
+          const files = [...e.target.files], body = {};
+          for (const f of files) { const text = await f.text(); const head = text.slice(0, 400);
+            if (/"?Payee"?/.test(head)) body.register_csv = text; else if (/"?Month"?/.test(head)) body.plan_csv = text; }
+          if (!body.register_csv && !body.plan_csv) return toast("Those don't look like YNAB export files.");
+          const r = await api("/api/import/ynab", "POST", body);
+          const newCats = Object.entries(r.new_categories);
+          openSheet(sheetHead("Import from YNAB", r.first_date ? `${shortDate(r.first_date)} to ${shortDate(r.last_date)}` : null),
+            h("div", { class: "box" },
+              body.register_csv ? [h("div", { class: "line" }, h("span", {}, "YNAB transactions"), h("b", {}, String(r.transactions))),
+                h("div", { class: "line" }, h("span", {}, "Matched to BurnRate"), h("b", {}, String(r.matched))),
+                h("div", { class: "line" }, h("span", {}, "Category will change"), h("b", {}, String(r.changed))),
+                r.splits ? h("div", { class: "line" }, h("span", {}, "Split like in YNAB"), h("b", {}, String(r.splits))) : null,
+                h("div", { class: "line" }, h("span", {}, "Not found in BurnRate"), h("b", {}, String(r.unmatched)))] : null,
+              body.plan_csv ? h("div", { class: "line" }, h("span", {}, "Assigned amounts"), h("b", {}, `${r.assigned_rows} in ${r.assigned_months.length} months`)) : null),
+            newCats.length ? [h("label", { class: "lbl", style: "margin-top:10px" }, "New categories to create"),
+              h("p", { class: "muted" }, newCats.map(([c, g]) => `${c} (${g})`).join(", "))] : null,
+            r.unmatched ? [h("label", { class: "lbl", style: "margin-top:10px" }, "Not found (older than your bank history, or other accounts)"),
+              r.unmatched_examples.map((u) => h("div", { class: "line muted" }, h("span", {}, `${shortDate(u.date)} · ${u.payee}`), h("span", {}, money(u.amount))))] : null,
+            h("button", { class: "btn primary wide", onclick: run(async () => {
+              const done = await api("/api/import/ynab", "POST", { ...body, apply: true });
+              closeSheet(); await loadCats(); state.plan = null; toast(`Imported: ${done.changed} categorized` + (done.assigned_rows ? `, ${done.assigned_rows} assigned amounts.` : "."));
+            }) }, "Import"));
+          e.target.value = "";
+        }) })),
       h("section", { class: "card" }, h("div", { class: "sec" }, "Payees & rules"),
         h("p", { class: "muted" }, "Renamed payees and \"Always for\" category rules."),
         h("button", { class: "btn wide", onclick: rulesSheet }, "Manage payees & rules")),
@@ -977,6 +1055,13 @@ const viewSettings = run(async () => {
         h("select", { class: "field", onchange: (e) => save({ sync_hours: +e.target.value }) },
           [[1, "Hour"], [3, "3 hours"], [6, "6 hours"], [12, "12 hours"]].map(([v, l]) => h("option", { value: v, selected: (cfg.sync_hours || 6) === v }, l))),
         h("button", { class: "btn wide", style: "margin-top:12px", onclick: run(async () => { const r = await api("/api/notify/test", "POST"); toast(r.detail); }) }, "Send a test notification"),
+        toggle("Sunday summary at 6 pm", "digest", cfg.digest !== false),
+        h("button", { class: "btn wide", style: "margin-top:8px", onclick: run(async () => {
+          const d = await api("/api/digest");
+          openSheet(sheetHead(d.title, "What Sunday's notification would say right now"), h("p", {}, d.body),
+            d.top.length ? h("div", { class: "box" }, d.top.map((t) => h("div", { class: "line" }, h("span", {}, t.name || "Uncategorized"), h("span", {}, money(t.total))))) : null,
+            h("button", { class: "btn primary wide", onclick: run(async () => { const r = await api("/api/digest/send", "POST"); toast(r.detail); }) }, "Send it to my phone now"));
+        }) }, "Preview this week's summary"),
         h("p", { class: "small muted", style: "margin:10px 0 0" }, "Notifications come from your phone (Termux:API). Banks usually post new charges a few times a day, so checking every hour catches them soonest.")),
       h("section", { class: "card" }, h("div", { class: "sec" }, "Accent color"),
         h("div", { class: "swatches" }, Object.entries(ACCENTS).map(([k, a]) => h("button", { class: "sw" + ((cfg.accent || "ember") === k ? " on" : ""), "aria-label": a[0], style: `background:${a[1]}`, onclick: () => save({ accent: k }) }))),

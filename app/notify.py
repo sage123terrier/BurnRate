@@ -19,12 +19,13 @@ def available() -> bool:
     return shutil.which("termux-notification") is not None
 
 
-def _send(nid: str, title: str, content: str) -> bool:
+def _send(nid: str, title: str, content: str, url: str = APP_URL, button: str | None = "Categorize") -> bool:
     if not available():
         return False
     cmd = ["termux-notification", "--id", nid, "--group", "burnrate", "--title", title, "--content", content,
-           "--priority", "high", "--icon", "account_balance_wallet",
-           "--action", f"termux-open-url {APP_URL}", "--button1", "Categorize", "--button1-action", f"termux-open-url {APP_URL}"]
+           "--priority", "high", "--icon", "account_balance_wallet", "--action", f"termux-open-url {url}"]
+    if button:
+        cmd += ["--button1", button, "--button1-action", f"termux-open-url {url}"]
     try:
         subprocess.run(cmd, timeout=10, check=False, capture_output=True)
         return True
@@ -72,6 +73,53 @@ def run(conn: sqlite3.Connection, mode: str) -> int:
     conn.execute("UPDATE transactions SET notified = 1 WHERE notified = 0")
     conn.commit()
     return sent
+
+
+def digest(conn: sqlite3.Connection, today: date | None = None) -> dict:
+    """The Sunday summary: last 7 days of spending, what's left to assign, piggy bank runway, IOUs."""
+    from . import budget
+    today = today or date.today()
+    start, prev_start = today - timedelta(days=6), today - timedelta(days=13)
+    q = (f"SELECT c.name, -SUM(t.amount) s FROM {TX_JOIN} LEFT JOIN categories c ON c.id = {EFFECTIVE} "
+         f"WHERE t.amount < 0 AND t.date BETWEEN ? AND ? AND COALESCE(c.kind, 'budget') = 'budget' AND {budget.ON_BUDGET} "
+         "GROUP BY c.name ORDER BY s DESC")
+    week = conn.execute(q, (start.isoformat(), today.isoformat())).fetchall()
+    last = conn.execute(q, (prev_start.isoformat(), (start - timedelta(days=1)).isoformat())).fetchall()
+    spent, spent_last = sum(r["s"] for r in week), sum(r["s"] for r in last)
+    p = budget.plan(conn, budget.this_month())
+    over = [c["name"] for g in p["groups"] for c in g["categories"] if c["status"] == "over"]
+    lines = [f"Spent {money(spent)} this week" + (f" ({'up' if spent > spent_last else 'down'} {money(abs(spent - spent_last))} from last week)" if spent_last else "") + "."]
+    if week:
+        top = week[0]
+        lines.append(f"Most went to {top['name'] or 'uncategorized'}: {money(top['s'])}.")
+    lines.append(f"Ready to Assign: {money(p['ready_to_assign'])}." if p["ready_to_assign"] >= 0 else
+                 f"You've assigned {money(-p['ready_to_assign'])} more than you have.")
+    if over:
+        lines.append("Overspent: " + ", ".join(over[:3]) + (f" and {len(over) - 3} more" if len(over) > 3 else "") + ".")
+    r = p.get("runway")
+    if r and r.get("months") is not None:
+        lines.append(f"Piggy bank: {money(r['balance'])}, lasts {r['months']} months.")
+    if p.get("friends_owe"):
+        lines.append(f"Friends owe you {money(p['friends_owe'])}.")
+    if p.get("uncategorized"):
+        lines.append(f"{p['uncategorized']} to review.")
+    return {"title": f"Your week: {money(spent)} spent", "body": " ".join(lines), "spent": round(spent, 2),
+            "spent_last_week": round(spent_last, 2), "top": [{"name": r["name"], "total": round(r["s"], 2)} for r in week[:5]]}
+
+
+def send_digest(conn: sqlite3.Connection) -> bool:
+    d = digest(conn)
+    return _send("burnrate-digest", d["title"], d["body"], url=APP_URL.replace("#review", "#plan"), button=None)
+
+
+def digest_due(conn: sqlite3.Connection, enabled: bool, now=None) -> bool:
+    """Sunday from 6 pm, once per week."""
+    from datetime import datetime
+    now = now or datetime.now()
+    if not enabled or now.weekday() != 6 or now.hour < 18:
+        return False
+    row = conn.execute("SELECT value FROM settings WHERE key = 'digest_last'").fetchone()
+    return not row or row["value"].strip('"') != now.date().isoformat()
 
 
 def test() -> dict:

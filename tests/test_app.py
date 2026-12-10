@@ -592,3 +592,90 @@ def test_opening_balance_start_month_and_piggy_bank(env):
     budget.auto_assign(conn, nxt, "reset_available")
     piggy = next(c for g in budget.plan(conn, nxt)["groups"] for c in g["categories"] if c["reserve"])
     assert piggy["available"] == 3000
+
+
+def test_friends_owe_me(env):
+    client, *_ = env
+    login(client)
+    m = month()
+    ids = cat_ids(client)
+    client.post("/api/transactions", headers=H, json={"date": m + "-01", "payee": "Paycheck", "amount": 500, "category_id": ids["Ready to Assign"]})
+    dinner = client.post("/api/transactions", headers=H, json={"date": m + "-02", "payee": "Olive Garden", "amount": -90,
+                                                                "category_id": ids["Dining Out"]}).json()["id"]
+    assert client.post(f"/api/transactions/{dinner}/owed", headers=H, json={"owed": [{"person": "Sam", "amount": 100}]}).status_code == 400
+    assert client.post(f"/api/transactions/{dinner}/owed", headers=H, json={"owed": [{"person": "Sam", "amount": 30},
+                                                                                       {"person": "Alex", "amount": 30}]}).status_code == 200
+    p = client.get(f"/api/plan?month={m}").json()
+    cats = {c["name"]: c for g in p["groups"] for c in g["categories"]}
+    assert cats["Dining Out"]["activity"] == -30            # only your share is spending
+    assert p["ready_to_assign"] == 440 and p["friends_owe"] == 60
+    data = client.get("/api/ious").json()
+    assert data["people"] == {"Sam": 30, "Alex": 30} and data["total"] == 60
+    # Sam pays $35 on Venmo (an extra $5 for gas): $30 settles the IOU, $5 goes to Ready to Assign
+    pay = client.post("/api/transactions", headers=H, json={"date": m + "-04", "payee": "Venmo Sam", "amount": 35}).json()["id"]
+    assert pay in [c["id"] for c in client.get("/api/ious").json()["candidates"]]
+    sam = next(i for i in data["open"] if i["person"] == "Sam")
+    assert client.post("/api/ious/settle", headers=H, json={"ids": [sam["id"]], "tx_id": pay}).status_code == 200
+    p = client.get(f"/api/plan?month={m}").json()
+    assert p["ready_to_assign"] == 475 and p["friends_owe"] == 30
+    # Alex is off the hook: their share becomes your dining spending
+    alex = next(i for i in data["open"] if i["person"] == "Alex")
+    client.delete(f"/api/ious/{alex['id']}", headers=H)
+    p = client.get(f"/api/plan?month={m}").json()
+    cats = {c["name"]: c for g in p["groups"] for c in g["categories"]}
+    assert cats["Dining Out"]["activity"] == -60 and p["friends_owe"] == 0
+
+
+def test_weekly_digest(env):
+    from datetime import date as d, datetime, timedelta
+    from app import notify, db as dbmod
+    client, _, settings = env
+    login(client)
+    ids = cat_ids(client)
+    today = d.today()
+    client.post("/api/transactions", headers=H, json={"date": today.isoformat(), "payee": "Kroger", "amount": -80, "category_id": ids["Groceries"]})
+    client.post("/api/transactions", headers=H, json={"date": (today - timedelta(days=9)).isoformat(), "payee": "Kroger", "amount": -50,
+                                                       "category_id": ids["Groceries"]})
+    dg = client.get("/api/digest").json()
+    assert dg["spent"] == 80 and dg["spent_last_week"] == 50 and dg["top"][0]["name"] == "Groceries"
+    assert "up $30.00 from last week" in dg["body"]
+    conn = dbmod.connect(settings.db_path)
+    sunday_evening = datetime(2026, 12, 13, 18, 30)
+    assert notify.digest_due(conn, True, sunday_evening) and not notify.digest_due(conn, False, sunday_evening)
+    assert not notify.digest_due(conn, True, datetime(2026, 12, 13, 9, 0)) and not notify.digest_due(conn, True, datetime(2026, 12, 12, 19, 0))
+    conn.execute("""INSERT INTO settings VALUES ('digest_last', '"2026-12-13"')""")
+    conn.commit()
+    assert not notify.digest_due(conn, True, sunday_evening)
+
+
+def test_ynab_import(env):
+    client, *_ = env
+    login(client)
+    link(client)
+    t = txs(client, days=3650)
+    ours = sorted(t.values(), key=lambda x: x["date"])
+    a, b = next(x for x in ours if x["amount"] < 0), [x for x in ours if x["amount"] < 0][1]
+    us = lambda iso: f"{iso[5:7]}/{iso[8:10]}/{iso[:4]}"
+    out = lambda amt: f"${-amt:,.2f}"
+    register = "﻿" + "\n".join([
+        '"Account","Flag","Date","Payee","Category Group/Category","Category Group","Category","Memo","Outflow","Inflow","Cleared"',
+        f'"Checking","","{us(a["date"])}","Somewhere","Fun: Concerts","Fun","Concerts","from ynab","{out(a["amount"])}","$0.00","Cleared"',
+        f'"Checking","","{us(b["date"])}","Split shop","Everyday: Groceries","Everyday","Groceries","Split (1/2) food","{out(round(b["amount"] / 2, 2))}","$0.00","Cleared"',
+        f'"Checking","","{us(b["date"])}","Split shop","Fun: Shopping","Fun","Shopping","Split (2/2) ","{out(round(b["amount"] - round(b["amount"] / 2, 2), 2))}","$0.00","Cleared"',
+        '"Checking","","04/02/2026","Old coffee","Everyday: Dining Out","Everyday","Dining Out","","$4.50","$0.00","Cleared"',
+    ])
+    plan = "\n".join(['"Month","Category Group/Category","Category Group","Category","Assigned","Activity","Available"',
+                      '"Apr 2026","Everyday: Groceries","Everyday","Groceries","$300.00","$0.00","$300.00"',
+                      '"Apr 2026","Inflow: Ready to Assign","Inflow","Ready to Assign","$0.00","$0.00","$0.00"'])
+    prev = client.post("/api/import/ynab", headers=H, json={"register_csv": register, "plan_csv": plan}).json()
+    assert prev["transactions"] == 3 and prev["matched"] == 2 and prev["unmatched"] == 1 and prev["splits"] == 1
+    assert prev["new_categories"] == {"Concerts": "Fun"} and prev["assigned_months"] == ["2026-04"]
+    assert "Concerts" not in cat_ids(client)                          # preview changes nothing
+    client.post("/api/import/ynab", headers=H, json={"register_csv": register, "plan_csv": plan, "apply": True})
+    ids = cat_ids(client)
+    t = txs(client, days=3650)
+    assert t[a["id"]]["category_id"] == ids["Concerts"]
+    parts = [x for x in t.values() if x.get("split_of") == b["id"]]
+    assert sorted(x["category"] for x in parts) == ["Groceries", "Shopping"]
+    assert client.get("/api/moves").json()[0]["label"] == "Imported from YNAB"
+    assert client.post("/api/import/ynab", headers=H, json={"register_csv": "nonsense"}).json()["transactions"] == 0
