@@ -65,6 +65,11 @@ class PlaidClient:
     def accounts(self, access_token: str) -> list[dict]:
         return self._post("/accounts/get", {"access_token": access_token})["accounts"]
 
+    def transactions_updated_at(self, access_token: str) -> str | None:
+        """When Plaid last pulled transactions from the bank (free; does not trigger a new pull)."""
+        status = self._post("/item/get", {"access_token": access_token}).get("status") or {}
+        return (status.get("transactions") or {}).get("last_successful_update")
+
     def sync_transactions(self, access_token: str, cursor: str | None) -> tuple[list, list, list, str]:
         """Follow /transactions/sync pages until has_more is false.
 

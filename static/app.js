@@ -12,6 +12,8 @@ const todayMonth = () => new Date().toISOString().slice(0, 7);
 const addMonths = (m, n) => { const d = new Date(+m.slice(0, 4), +m.slice(5, 7) - 1 + n, 1); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0"); };
 const monthName = (m, style = "short") => new Date(+m.slice(0, 4), +m.slice(5, 7) - 1, 1).toLocaleDateString("en-US", style === "long" ? { month: "long", year: "numeric" } : style === "mon" ? { month: "short" } : { month: "short", year: "numeric" });
 const titleCase = (s) => s.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+const ago = (iso) => { const mins = Math.round((Date.now() - new Date(iso)) / 6e4);
+  return mins < 1 ? "just now" : mins < 60 ? `${mins} min ago` : mins < 1440 ? `${Math.round(mins / 60)} h ago` : new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }); };
 const shortDate = (d) => new Date(d + "T00:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" });
 const parseMoney = (v) => { const n = parseFloat(String(v).replace(/[^0-9.\-]/g, "")); return isNaN(n) ? 0 : n; };
 const isDesk = () => matchMedia("(min-width: 1000px)").matches;
@@ -930,11 +932,13 @@ const viewSettings = run(async () => {
         accounts.map((a) => h("div", { class: "li" },
           h("input", { class: "memo", style: "color:var(--text);font-size:13.5px", value: a.name, "aria-label": `Rename ${a.name}`,
             onchange: run(async (e) => { await api(`/api/accounts/${encodeURIComponent(a.id)}`, "PATCH", { name: e.target.value.trim() }); loadAccounts(); toast("Renamed."); }) }),
-          h("span", { class: "muted small" }, a.last_four ? `··${a.last_four}` : a.institution), h("b", { class: "num " + (a.balance < 0 ? "over" : "") }, money(a.balance)))),
+          h("span", { class: "muted small" }, a.last_four ? `··${a.last_four}` : a.institution), h("b", { class: "num " + (a.balance < 0 ? "over" : ""), style: "white-space:nowrap" }, money(a.balance)))),
         h("div", { class: "sec", style: "margin-top:16px" }, "Bank links"),
         items.map((it) => h("div", { class: "li" },
           h("div", {}, h("div", {}, it.institution), h("div", { class: "small " + (it.status === "error" ? "over" : "muted") },
-            it.status === "error" ? it.status_detail : it.last_synced_at ? "Synced " + new Date(it.last_synced_at).toLocaleString() : "Not synced yet")),
+            it.status === "error" ? it.status_detail : !it.last_synced_at ? "Not synced yet"
+              : [it.bank_updated_at ? `Plaid last got data from the bank ${ago(it.bank_updated_at)}` : "Plaid hasn't reported when it last checked the bank",
+                 h("br", {}), `BurnRate checked Plaid ${ago(it.last_synced_at)}` + (it.newest ? ` · newest charge ${shortDate(it.newest)}` : "")])),
           h("div", { style: "display:flex;gap:6px" },
             it.status === "error" ? h("button", { class: "btn primary", onclick: () => openPlaid(it.id) }, "Reconnect") : null,
             h("button", { class: "btn danger", onclick: run(async () => {

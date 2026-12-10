@@ -49,6 +49,7 @@ MIGRATIONS = {
     "categories": [("note", "TEXT"), ("snoozed", "TEXT"), ("account_id", "TEXT"), ("reserve", "INTEGER NOT NULL DEFAULT 0"),
                    ("release_amount", "REAL"), ("release_mode", "TEXT")],
     "groups": [("collapsed", "INTEGER NOT NULL DEFAULT 0"), ("system", "INTEGER NOT NULL DEFAULT 0")],
+    "items": [("bank_updated_at", "TEXT")],
     "accounts": [("nickname", "TEXT"), ("tracking", "INTEGER NOT NULL DEFAULT 0"), ("reconciled_at", "TEXT")],
     "transactions": [("needs_review", "INTEGER NOT NULL DEFAULT 0"), ("notified", "INTEGER NOT NULL DEFAULT 1"),
                      ("first_seen", "TEXT"), ("is_split", "INTEGER NOT NULL DEFAULT 0"), ("split_of", "TEXT"),

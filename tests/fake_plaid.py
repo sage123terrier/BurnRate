@@ -59,6 +59,8 @@ def make_transport(state: dict | None = None, page_size: int = 4) -> httpx.MockT
             return err("ITEM_LOGIN_REQUIRED")
         if path == "/accounts/get":
             return httpx.Response(200, json={"accounts": ACCOUNTS})
+        if path == "/item/get":
+            return httpx.Response(200, json={"item": {}, "status": {"transactions": {"last_successful_update": "2026-12-10T08:02:00Z"}}})
         if path == "/item/remove":
             state["item_removed"] = True
             return httpx.Response(200, json={})

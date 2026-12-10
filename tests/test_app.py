@@ -118,6 +118,8 @@ def test_link_and_categorize(env):
     assert t["txn_7"]["category"] == "Shopping" and t["txn_8"]["category"] == "Subscriptions"
     assert t["txn_9"]["status"] == "pending"
     assert all(r.url.host == "sandbox.plaid.com" for r, _ in state["requests"])
+    item = client.get("/api/items").json()[0]
+    assert item["bank_updated_at"] == "2026-12-10T08:02:00Z" and item["newest"]
 
 
 def test_incremental_sync_removes_and_is_idempotent(env):

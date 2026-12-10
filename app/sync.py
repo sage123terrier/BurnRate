@@ -78,9 +78,14 @@ def sync_item(conn: sqlite3.Connection, vault: TokenVault, client: PlaidClient, 
             _upsert_tx(conn, t, notify_new=not first_pull)
         for r in removed:  # e.g. a pending charge that has now posted under a new id
             conn.execute("DELETE FROM transactions WHERE id = ? OR split_of = ?", (r["transaction_id"], r["transaction_id"]))
+        try:
+            bank_at = client.transactions_updated_at(token)
+        except PlaidError:
+            bank_at = None
         conn.execute(
-            "UPDATE items SET cursor=?, status='ok', status_detail=NULL, last_synced_at=? WHERE id=?",
-            (cursor or row["cursor"], datetime.now(timezone.utc).isoformat(timespec="seconds"), item_id),
+            "UPDATE items SET cursor=?, status='ok', status_detail=NULL, last_synced_at=?, "
+            "bank_updated_at=COALESCE(?, bank_updated_at) WHERE id=?",
+            (cursor or row["cursor"], datetime.now(timezone.utc).isoformat(timespec="seconds"), bank_at, item_id),
         )
         conn.commit()
     except PlaidError as exc:

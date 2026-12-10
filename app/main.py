@@ -314,7 +314,9 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     @app.get("/api/items", dependencies=auth)
     def items():
         rows = conn.execute(
-            "SELECT id, institution, status, status_detail, last_synced_at FROM items ORDER BY created_at"
+            "SELECT i.id, i.institution, i.status, i.status_detail, i.last_synced_at, i.bank_updated_at, "
+            "(SELECT MAX(t.date) FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE a.item_id = i.id) AS newest "
+            "FROM items i ORDER BY i.created_at"
         ).fetchall()
         return [dict(r) for r in rows]
 
