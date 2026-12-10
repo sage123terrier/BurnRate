@@ -428,3 +428,25 @@ def test_low_confidence_guess_needs_review():
     assert guess("SOME CAFE", "FOOD_AND_DRINK", None, "HIGH") == ("dining", False)
     assert guess("ASDF LLC") == ("other", True)
     assert guess("PAYMENT THANK YOU") == ("transfer", False)
+
+
+def test_split_transaction(env):
+    client, *_ = env
+    login(client)
+    m = month()
+    ids = cat_ids(client)
+    tx = client.post("/api/transactions", headers=H, json={"date": m + "-05", "payee": "Target", "amount": -100,
+                                                            "category_id": ids["Groceries"]}).json()["id"]
+    bad = client.post(f"/api/transactions/{tx}/split", headers=H, json={"parts": [
+        {"category_id": ids["Groceries"], "amount": -60}, {"category_id": ids["Dining Out"], "amount": -30}]})
+    assert bad.status_code == 400
+    ok = client.post(f"/api/transactions/{tx}/split", headers=H, json={"parts": [
+        {"category_id": ids["Groceries"], "amount": -70}, {"category_id": ids["Dining Out"], "amount": -30}]})
+    assert ok.status_code == 200
+    rows = client.get(f"/api/transactions?month={m}").json()
+    assert sorted(r["amount"] for r in rows) == [-70, -30] and all(r["split_of"] == tx for r in rows)
+    cats = {c["name"]: c for g in client.get(f"/api/plan?month={m}").json()["groups"] for c in g["categories"]}
+    assert cats["Groceries"]["activity"] == -70 and cats["Dining Out"]["activity"] == -30
+    client.delete(f"/api/transactions/{tx}/split", headers=H)
+    rows = client.get(f"/api/transactions?month={m}").json()
+    assert [r["amount"] for r in rows] == [-100]

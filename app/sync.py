@@ -77,7 +77,7 @@ def sync_item(conn: sqlite3.Connection, vault: TokenVault, client: PlaidClient, 
         for t in added + modified:
             _upsert_tx(conn, t, notify_new=not first_pull)
         for r in removed:  # e.g. a pending charge that has now posted under a new id
-            conn.execute("DELETE FROM transactions WHERE id = ?", (r["transaction_id"],))
+            conn.execute("DELETE FROM transactions WHERE id = ? OR split_of = ?", (r["transaction_id"], r["transaction_id"]))
         conn.execute(
             "UPDATE items SET cursor=?, status='ok', status_detail=NULL, last_synced_at=? WHERE id=?",
             (cursor or row["cursor"], datetime.now(timezone.utc).isoformat(timespec="seconds"), item_id),

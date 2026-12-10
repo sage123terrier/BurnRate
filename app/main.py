@@ -113,6 +113,16 @@ class TxEditBody(BaseModel):
     memo: str | None = None
 
 
+class SplitPart(BaseModel):
+    category_id: int
+    amount: float
+    memo: str | None = None
+
+
+class SplitBody(BaseModel):
+    parts: list[SplitPart]
+
+
 class NewTxBody(BaseModel):
     date: date
     payee: str = Field(min_length=1, max_length=80)
@@ -445,7 +455,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     def list_transactions(days: int = 90, category_id: int | None = None, uncategorized: bool = False, review: bool = False,
                           account_id: str | None = None, q: str | None = None, month: str | None = None,
                           limit: int = 400):
-        sql = (f"SELECT t.id, t.date, t.description, t.merchant, t.amount, t.status, t.memo, t.manual, "
+        sql = (f"SELECT t.id, t.date, t.description, t.merchant, t.amount, t.status, t.memo, t.manual, t.split_of, "
                f"({budget.EFFECTIVE} IS NULL OR (t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL)) AS review, "
                f"{budget.EFFECTIVE} AS category_id, c.name AS category, c.kind, t.category_id IS NOT NULL AS edited, "
                f"COALESCE(a.nickname, a.name) AS account, a.last_four, a.type AS account_type FROM {budget.TX_JOIN} JOIN accounts a ON a.id = t.account_id "
@@ -501,6 +511,38 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         conn.commit()
         return {"ok": True}
 
+    @app.post("/api/transactions/{tx_id}/split", dependencies=auth)
+    def split_transaction(tx_id: str, body: SplitBody):
+        """Replace one charge with parts in different categories. The parts must add up to the charge."""
+        p = conn.execute("SELECT * FROM transactions WHERE id = ? AND split_of IS NULL", (tx_id,)).fetchone()
+        if p is None:
+            raise HTTPException(404, "Transaction not found")
+        if len(body.parts) < 2:
+            raise HTTPException(400, "A split needs at least two parts")
+        if abs(sum(x.amount for x in body.parts) - p["amount"]) > 0.005:
+            raise HTTPException(400, f"Parts must add up to {p['amount']:.2f}")
+        for x in body.parts:
+            cat = conn.execute("SELECT kind FROM categories WHERE id = ?", (x.category_id,)).fetchone()
+            if not cat or cat["kind"] == "ccpay":
+                raise HTTPException(400, "Unknown category")
+        conn.execute("DELETE FROM transactions WHERE split_of = ?", (tx_id,))
+        for i, x in enumerate(body.parts):
+            conn.execute("INSERT INTO transactions (id, account_id, date, description, merchant, amount, status, bank_category, "
+                         "auto_key, category_id, memo, manual, needs_review, notified, split_of) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?)",
+                         (f"{tx_id}~{i}", p["account_id"], p["date"], p["description"], p["merchant"], r2(x.amount), p["status"],
+                          p["bank_category"], p["auto_key"], x.category_id, (x.memo or "")[:200] or None, tx_id))
+        conn.execute("UPDATE transactions SET is_split = 1, needs_review = 0 WHERE id = ?", (tx_id,))
+        conn.commit()
+        return {"ok": True}
+
+    @app.delete("/api/transactions/{tx_id}/split", dependencies=auth)
+    def unsplit_transaction(tx_id: str):
+        conn.execute("DELETE FROM transactions WHERE split_of = ?", (tx_id,))
+        conn.execute("UPDATE transactions SET is_split = 0 WHERE id = ?", (tx_id,))
+        conn.commit()
+        return {"ok": True}
+
     @app.post("/api/transactions", dependencies=auth)
     def add_transaction(body: NewTxBody):
         tx_id = "manual_" + secrets.token_hex(8)
@@ -529,7 +571,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     def accounts():
         return [dict(r) for r in conn.execute(
             "SELECT a.id, COALESCE(a.nickname, a.name) AS name, a.type, a.last_four, a.institution, a.item_id, "
-            "CASE WHEN a.balance IS NULL THEN (SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE account_id = a.id) "
+            "CASE WHEN a.balance IS NULL THEN (SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE account_id = a.id AND is_split = 0) "
             "WHEN a.type IN ('credit', 'loan') THEN -a.balance ELSE a.balance END AS balance "
             "FROM accounts a ORDER BY a.type = 'credit', a.item_id IS NULL, a.institution, a.name")]
 

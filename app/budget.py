@@ -7,7 +7,7 @@ from .categorize import COFFEE
 
 # The category a transaction counts toward: your pick > merchant rule > auto key
 EFFECTIVE = "COALESCE(t.category_id, r.category_id, k.category_id)"
-TX_JOIN = ("transactions t LEFT JOIN merchant_rules r ON r.merchant = t.merchant "
+TX_JOIN = ("(SELECT * FROM transactions WHERE is_split = 0) t LEFT JOIN merchant_rules r ON r.merchant = t.merchant "
            "LEFT JOIN category_keys k ON k.key = t.auto_key")
 
 
@@ -345,7 +345,7 @@ def reports(conn: sqlite3.Connection, span: str = "year") -> dict:
     # net worth: today's balances, walked back through monthly cash flow
     bal = conn.execute("SELECT COALESCE(SUM(CASE WHEN type IN ('credit','loan') THEN -balance ELSE balance END), 0) FROM accounts "
                        "WHERE balance IS NOT NULL").fetchone()[0]
-    flows = dict(conn.execute("SELECT substr(date,1,7), SUM(amount) FROM transactions WHERE date >= ? GROUP BY 1", (first12 + "-01",)).fetchall())
+    flows = dict(conn.execute("SELECT substr(date,1,7), SUM(amount) FROM transactions WHERE date >= ? AND is_split = 0 GROUP BY 1", (first12 + "-01",)).fetchall())
     nw, running = [], bal
     for m in reversed(list(inout)):
         nw.append({"month": m, "value": r2(running)})
