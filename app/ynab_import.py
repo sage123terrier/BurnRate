@@ -9,6 +9,7 @@ Transactions are matched on amount and date (within a few days); each BurnRate t
 YNAB split transactions ("Split (1/3)" memos) are matched on their total and split the same way here.
 """
 import csv
+import hashlib
 import io
 import re
 import sqlite3
@@ -120,8 +121,9 @@ class Mapper:
             return -1  # placeholder for a category that will be created
         gname = group or "Imported"
         g = self.conn.execute("SELECT id FROM groups WHERE name = ? AND system = 0", (gname,)).fetchone()
-        gid = g["id"] if g else self.conn.execute("INSERT INTO groups (name, sort) VALUES (?, (SELECT COALESCE(MAX(sort), 0) + 1 FROM groups))",
-                                                  (gname,)).lastrowid
+        gid = g["id"] if g else self.conn.execute(
+            "INSERT INTO groups (name, sort, hidden) VALUES (?, (SELECT COALESCE(MAX(sort), 0) + 1 FROM groups), ?)",
+            (gname, int(gname.lower() == "hidden categories"))).lastrowid
         cid = self.conn.execute("INSERT INTO categories (group_id, name, sort) VALUES (?, ?, (SELECT COALESCE(MAX(sort), 0) + 1 FROM categories))",
                                 (gid, cat)).lastrowid
         self.by_name[key] = cid
@@ -130,7 +132,7 @@ class Mapper:
 
 def _match(conn: sqlite3.Connection, ynab: list[dict], days: int = 3) -> list[tuple[dict, dict | None]]:
     ours = [dict(r) for r in conn.execute(
-        f"SELECT t.id, t.date, t.amount, t.merchant, t.is_split, {budget.EFFECTIVE} AS cid FROM transactions t "
+        f"SELECT t.id, t.account_id, t.date, t.amount, t.merchant, t.is_split, {budget.EFFECTIVE} AS cid FROM transactions t "
         "LEFT JOIN merchant_rules r ON r.merchant = t.merchant LEFT JOIN category_keys k ON k.key = t.auto_key "
         "WHERE t.split_of IS NULL")]
     by_amount = defaultdict(list)
@@ -155,18 +157,34 @@ def _match(conn: sqlite3.Connection, ynab: list[dict], days: int = 3) -> list[tu
     return out
 
 
-def run(conn: sqlite3.Connection, register: str | None, plan_csv: str | None, apply: bool) -> dict:
+def _history_id(y: dict, n: int) -> str:
+    key = f"{y['account']}|{y['date'].isoformat()}|{y['payee']}|{y['amount']:.2f}|{n}"
+    return "ynab_" + hashlib.sha1(key.encode()).hexdigest()[:16]
+
+
+def run(conn: sqlite3.Connection, register: str | None, plan_csv: str | None, apply: bool,
+        history: dict[str, str] | None = None) -> dict:
+    """history: YNAB account name -> BurnRate account id. YNAB transactions in that account that are older than
+    BurnRate's own history there are added with their YNAB category (balances still come from the bank)."""
     """Preview (apply=False) or apply the import. Applying is one batch: categories set by hand, assignments undoable."""
     mapper = Mapper(conn, create=apply)
     result = {"transactions": 0, "matched": 0, "changed": 0, "unmatched": 0, "unmatched_examples": [],
               "splits": 0, "new_categories": {}, "assigned_months": [], "assigned_rows": 0, "skipped_plan_rows": 0,
-              "first_date": None, "last_date": None}
+              "first_date": None, "last_date": None, "columns": [], "categories_seen": {}, "matched_no_category": 0,
+              "matched_same": 0, "oldest_burnrate": None, "accounts": [], "history_added": 0,
+              "rules_learned": 0, "keys_remapped": 0}
+    key_votes: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))   # BurnRate's guess -> YNAB's pick
+    merchant_votes: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
     if register:
-        ynab = parse_register(register)
+        result["columns"] = list(csv.reader(io.StringIO(register.lstrip("\ufeff").split("\n", 1)[0])))[0] if register.strip() else []
+        result["oldest_burnrate"] = conn.execute("SELECT MIN(date) FROM transactions WHERE manual = 0").fetchone()[0]
+        ynab = [y for y in parse_register(register) if y["payee"].strip().lower() != "starting balance"]
         result["transactions"] = len(ynab)
         if ynab:
             result["first_date"], result["last_date"] = ynab[0]["date"].isoformat(), ynab[-1]["date"].isoformat()
-        for y, t in _match(conn, ynab):
+        pairs = _match(conn, ynab)
+        _history(conn, pairs, mapper, history or {}, apply, result)
+        for y, t in pairs:
             if t is None:
                 result["unmatched"] += 1
                 if len(result["unmatched_examples"]) < 8:
@@ -183,8 +201,18 @@ def run(conn: sqlite3.Connection, register: str | None, plan_csv: str | None, ap
                 if apply and not t["is_split"]:
                     _split(conn, t["id"], [(cid, p["amount"], p["memo"]) for cid, p in zip(ids, y["parts"])])
                 continue
+            label = f"{y['group']}: {y['category']}" if y["group"] else (y["category"] or "(none)")
+            result["categories_seen"][label] = result["categories_seen"].get(label, 0) + 1
             cid = mapper(y["group"], y["category"], y["payee"])
-            if cid is None or cid == t["cid"]:
+            if cid is None:
+                result["matched_no_category"] += 1
+                continue
+            if _kind_for(y["group"], y["category"], y["payee"]) == "budget":
+                if t["cid"] is not None:
+                    key_votes[t["cid"]][cid] += 1
+                merchant_votes[t["merchant"]][cid] += 1
+            if cid == t["cid"]:
+                result["matched_same"] += 1
                 continue
             result["changed"] += 1
             if apply:
@@ -212,9 +240,73 @@ def run(conn: sqlite3.Connection, register: str | None, plan_csv: str | None, ap
             budget.apply_changes(conn, "Imported from YNAB", changes)
         result["assigned_months"].sort()
     result["new_categories"] = mapper.new
+    _learn(conn, key_votes, merchant_votes, apply, result)
     if apply:
         conn.commit()
     return result
+
+
+def _learn(conn: sqlite3.Connection, key_votes, merchant_votes, apply: bool, result: dict) -> None:
+    """So new charges land in your YNAB categories: point BurnRate's built-in guesses at the YNAB category they
+    usually became, and add an "Always for" rule for merchants you always filed the same way (never replacing yours)."""
+    budget_ids = {r["id"] for r in conn.execute("SELECT id FROM categories WHERE kind = 'budget'")}
+    for old, votes in key_votes.items():
+        new, n = max(votes.items(), key=lambda kv: kv[1])
+        if old in budget_ids and new != old and n >= 2 and n * 2 > sum(votes.values()):
+            result["keys_remapped"] += 1
+            if apply:
+                conn.execute("UPDATE category_keys SET category_id = ? WHERE category_id = ?", (new, old))
+    for merchant, votes in merchant_votes.items():
+        if len(votes) == 1:
+            (new, n), = votes.items()
+            if n >= 2 and not conn.execute("SELECT 1 FROM merchant_rules WHERE merchant = ?", (merchant,)).fetchone():
+                result["rules_learned"] += 1
+                if apply and new > 0:
+                    conn.execute("INSERT INTO merchant_rules VALUES (?, ?)", (merchant, new))
+
+
+def _history(conn: sqlite3.Connection, pairs, mapper, chosen: dict, apply: bool, result: dict) -> None:
+    accts = {a["id"]: dict(a) for a in conn.execute(
+        "SELECT a.id, COALESCE(a.nickname, a.name) AS name, a.last_four, a.type, "
+        "(SELECT MIN(date) FROM transactions t WHERE t.account_id = a.id AND t.id NOT LIKE 'ynab_%' AND t.manual = 0) AS oldest "
+        "FROM accounts a WHERE a.tracking = 0")}
+    votes: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for y, t in pairs:
+        if t is not None:
+            votes[y["account"]][t["account_id"]] += 1
+    names = sorted({y["account"] for y, _ in pairs})
+    for name in names:
+        guess = max(votes[name].items(), key=lambda kv: kv[1])[0] if votes[name] else None
+        if guess is None:  # nothing matched: try the last four digits, then the account type
+            digits = re.findall(r"\d{4}", name)
+            guess = next((a["id"] for a in accts.values() if a["last_four"] and a["last_four"] in digits), None)
+            if guess is None:
+                word = "saving" if "saving" in name.lower() else "check" if "check" in name.lower() else None
+                hits = [a["id"] for a in accts.values() if word and word in a["name"].lower()]
+                guess = hits[0] if len(hits) == 1 else None
+        target = chosen.get(name, guess) if chosen else guess
+        cutoff = accts.get(target, {}).get("oldest") if target else None
+        older = [y for y, t in pairs if t is None and y["account"] == name and (cutoff is None or y["date"].isoformat() < cutoff)]
+        result["accounts"].append({"ynab": name, "suggested": guess, "older": len(older), "cutoff": cutoff,
+                                   "first": older[0]["date"].isoformat() if older else None})
+        if not (apply and chosen and chosen.get(name) and chosen[name] in accts):
+            continue
+        seen: dict[tuple, int] = defaultdict(int)
+        for y in older:
+            key = (y["date"], y["payee"], y["amount"])
+            seen[key] += 1
+            cid = mapper(y["group"], y["category"], y["payee"]) if not y["parts"] else None
+            tid = _history_id(y, seen[key])
+            cur = conn.execute("INSERT OR IGNORE INTO transactions (id, account_id, date, description, merchant, amount, status, "
+                               "auto_key, category_id, memo, manual, needs_review, notified, first_seen) "
+                               "VALUES (?, ?, ?, ?, ?, ?, 'posted', 'ynab', ?, ?, 0, 0, 1, datetime('now'))",
+                               (tid, chosen[name], y["date"].isoformat(), y["payee"] or "YNAB", (y["payee"] or "YNAB").upper()[:60],
+                                y["amount"], cid, (y["memo"] or "")[:200] or None))
+            if cur.rowcount and y["parts"]:
+                ids = [mapper(p["group"], p["category"], p["payee"]) for p in y["parts"]]
+                if all(i is not None for i in ids):
+                    _split(conn, tid, [(i, p["amount"], p["memo"]) for i, p in zip(ids, y["parts"])])
+            result["history_added"] += cur.rowcount
 
 
 def _split(conn: sqlite3.Connection, tx_id: str, parts: list[tuple[int, float, str]]) -> None:

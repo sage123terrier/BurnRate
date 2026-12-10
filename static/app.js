@@ -1026,21 +1026,42 @@ const viewSettings = run(async () => {
           if (!body.register_csv && !body.plan_csv) return toast("Those don't look like YNAB export files.");
           const r = await api("/api/import/ynab", "POST", body);
           const newCats = Object.entries(r.new_categories);
+          const accts = (await api("/api/accounts")).filter((a) => !a.tracking);
+          const hist = (r.accounts || []).filter((a) => a.older > 0).map((a) => {
+            const sel = h("select", { class: "field" }, h("option", { value: "" }, "Don't bring these in"),
+              accts.map((x) => h("option", { value: x.id, selected: x.id === a.suggested }, x.last_four ? `${x.name} ··${x.last_four}` : x.name)));
+            return { a, sel };
+          });
           openSheet(sheetHead("Import from YNAB", r.first_date ? `${shortDate(r.first_date)} to ${shortDate(r.last_date)}` : null),
             h("div", { class: "box" },
               body.register_csv ? [h("div", { class: "line" }, h("span", {}, "YNAB transactions"), h("b", {}, String(r.transactions))),
                 h("div", { class: "line" }, h("span", {}, "Matched to BurnRate"), h("b", {}, String(r.matched))),
                 h("div", { class: "line" }, h("span", {}, "Category will change"), h("b", {}, String(r.changed))),
                 r.splits ? h("div", { class: "line" }, h("span", {}, "Split like in YNAB"), h("b", {}, String(r.splits))) : null,
-                h("div", { class: "line" }, h("span", {}, "Not found in BurnRate"), h("b", {}, String(r.unmatched)))] : null,
+                h("div", { class: "line" }, h("span", {}, "Not found in BurnRate"), h("b", {}, String(r.unmatched))),
+                h("div", { class: "line" }, h("span", {}, "Merchants to always file like YNAB"), h("b", {}, String(r.rules_learned))),
+                h("div", { class: "line" }, h("span", {}, "Starter categories to redirect"), h("b", {}, String(r.keys_remapped)))] : null,
               body.plan_csv ? h("div", { class: "line" }, h("span", {}, "Assigned amounts"), h("b", {}, `${r.assigned_rows} in ${r.assigned_months.length} months`)) : null),
+            body.register_csv ? [h("label", { class: "lbl", style: "margin-top:10px" }, "What BurnRate read from your file"),
+              h("div", { class: "box" },
+                h("div", { class: "line" }, h("span", {}, "BurnRate's history starts"), h("b", {}, r.oldest_burnrate ? shortDate(r.oldest_burnrate) : "no bank data")),
+                h("div", { class: "line" }, h("span", {}, "Matched, already the same category"), h("b", {}, String(r.matched_same))),
+                h("div", { class: "line" }, h("span", {}, "Matched, but no category in the file"), h("b", {}, String(r.matched_no_category)))),
+              h("p", { class: "muted", style: "font-size:12px" }, "Columns: " + r.columns.join(", ")),
+              h("p", { class: "muted", style: "font-size:12px" }, "Categories on matched rows: " + Object.entries(r.categories_seen).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([c, n]) => `${c} (${n})`).join(", "))] : null,
             newCats.length ? [h("label", { class: "lbl", style: "margin-top:10px" }, "New categories to create"),
               h("p", { class: "muted" }, newCats.map(([c, g]) => `${c} (${g})`).join(", "))] : null,
             r.unmatched ? [h("label", { class: "lbl", style: "margin-top:10px" }, "Not found (older than your bank history, or other accounts)"),
               r.unmatched_examples.map((u) => h("div", { class: "line muted" }, h("span", {}, `${shortDate(u.date)} · ${u.payee}`), h("span", {}, money(u.amount))))] : null,
+            hist.length ? [h("label", { class: "lbl", style: "margin-top:10px" }, "Bring in older history"),
+              h("p", { class: "muted", style: "font-size:12px" }, "Your bank only gave BurnRate part of your history. These YNAB transactions are older than that; pick which account each belongs to. Balances still come from your bank."),
+              hist.map(({ a, sel }) => h("div", { style: "margin-bottom:8px" },
+                h("div", { class: "small" }, `YNAB "${a.ynab}": ${a.older} transactions from ${shortDate(a.first)}` + (a.cutoff ? ` to before ${shortDate(a.cutoff)}` : "")), sel))] : null,
             h("button", { class: "btn primary wide", onclick: run(async () => {
-              const done = await api("/api/import/ynab", "POST", { ...body, apply: true });
-              closeSheet(); await loadCats(); state.plan = null; toast(`Imported: ${done.changed} categorized` + (done.assigned_rows ? `, ${done.assigned_rows} assigned amounts.` : "."));
+              const history = Object.fromEntries(hist.filter(({ sel }) => sel.value).map(({ a, sel }) => [a.ynab, sel.value]));
+              const done = await api("/api/import/ynab", "POST", { ...body, apply: true, history });
+              closeSheet(); await loadCats(); state.plan = null;
+              toast(`Imported: ${done.changed} categorized` + (done.history_added ? `, ${done.history_added} older transactions` : "") + (done.assigned_rows ? `, ${done.assigned_rows} assigned amounts` : "") + (done.rules_learned ? `, ${done.rules_learned} merchant rules learned.` : "."));
             }) }, "Import"));
           e.target.value = "";
         }) })),

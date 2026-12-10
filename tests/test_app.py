@@ -679,3 +679,12 @@ def test_ynab_import(env):
     assert sorted(x["category"] for x in parts) == ["Groceries", "Shopping"]
     assert client.get("/api/moves").json()[0]["label"] == "Imported from YNAB"
     assert client.post("/api/import/ynab", headers=H, json={"register_csv": "nonsense"}).json()["transactions"] == 0
+    # older history: the April coffee predates the bank's history, so it can be brought in, once
+    prev = client.post("/api/import/ynab", headers=H, json={"register_csv": register}).json()
+    acc = prev["accounts"][0]
+    assert acc["ynab"] == "Checking" and acc["older"] == 1 and acc["suggested"] == a.get("account_id", acc["suggested"])
+    body = {"register_csv": register, "apply": True, "history": {"Checking": acc["suggested"]}}
+    assert client.post("/api/import/ynab", headers=H, json=body).json()["history_added"] == 1
+    assert client.post("/api/import/ynab", headers=H, json=body).json()["history_added"] == 0
+    old = [x for x in txs(client, days=3650).values() if x["date"] == "2026-04-02"]
+    assert len(old) == 1 and old[0]["category"] == "Dining Out" and old[0]["amount"] == -4.5

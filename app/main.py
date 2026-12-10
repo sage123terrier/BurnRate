@@ -178,6 +178,7 @@ class YnabImportBody(BaseModel):
     register_csv: str | None = Field(default=None, max_length=30_000_000)
     plan_csv: str | None = Field(default=None, max_length=30_000_000)
     apply: bool = False
+    history: dict[str, str] | None = None
 
 
 class NewTxBody(BaseModel):
@@ -275,6 +276,9 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         response.headers["X-Frame-Options"] = "DENY"
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
+        elif request.url.path.startswith("/static/"):
+            # always check for a newer app.js/styles.css after an update (unchanged files still come back as 304)
+            response.headers["Cache-Control"] = "no-cache"
         return response
 
     def require_login(request: Request):
@@ -898,7 +902,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         if not body.register_csv and not body.plan_csv:
             raise HTTPException(400, "Choose the Register and/or Plan CSV from your YNAB export")
         try:
-            return ynab_import.run(conn, body.register_csv, body.plan_csv, body.apply)
+            return ynab_import.run(conn, body.register_csv, body.plan_csv, body.apply, body.history)
         except (ValueError, KeyError) as exc:
             conn.rollback()
             raise HTTPException(400, f"Couldn't read that file: {exc}")
