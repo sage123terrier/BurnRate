@@ -591,8 +591,37 @@ function pickerSheet(t, many = null) {
     many ? null : h("div", { class: "li", style: "border-top:0" }, h("span", {}, `Always use for ${titleCase(t.merchant)}`), always),
     !many && !isDesk() ? h("input", { class: "field", placeholder: "Memo (optional)", value: t.memo || "", "aria-label": "Memo",
       onchange: run(async (e) => { await api(`/api/transactions/${encodeURIComponent(t.id)}`, "PATCH", { memo: e.target.value }); toast("Memo saved."); }) }) : null,
+    !many && t.split_of ? h("button", { class: "btn wide", onclick: run(async () => {
+      await api(`/api/transactions/${encodeURIComponent(t.split_of)}/split`, "DELETE"); closeSheet(); viewTx(true); toast("Split removed.");
+    }) }, "Undo split") : null,
+    !many && !t.split_of ? h("button", { class: "btn wide", onclick: () => splitSheet(t) }, "Split across categories") : null,
     !many && t.manual ? h("button", { class: "btn danger wide", onclick: run(async () => { await api(`/api/transactions/${encodeURIComponent(t.id)}`, "DELETE"); closeSheet(); viewTx(); }) }, "Delete transaction") : null);
   setTimeout(() => search.focus(), 50);
+}
+
+function splitSheet(t) {
+  const { categories } = state.cats;
+  const usable = categories.filter((c) => (c.kind === "budget" && !c.hidden) || c.kind === "income");
+  const left = h("div", { class: "sub" });
+  const rows = h("div", {});
+  const total = () => [...rows.querySelectorAll("input")].reduce((s, i) => s + (parseMoney(i.value) || 0), 0);
+  const update = () => { const r = Math.abs(t.amount) - total(); left.textContent = Math.abs(r) < 0.005 ? "Parts add up." : `${money(r)} left to split`; };
+  const addRow = (cid, amt) => {
+    const sel = h("select", { class: "field" }, usable.map((c) => h("option", { value: c.id, selected: c.id === cid }, c.name)));
+    const inp = h("input", { class: "field num", inputmode: "decimal", placeholder: "Amount", value: amt ? amt.toFixed(2) : "", oninput: update });
+    rows.append(h("div", { class: "row2" }, sel, inp)); update();
+  };
+  addRow(t.category_id, Math.abs(t.amount)); addRow(null, 0);
+  const save = run(async () => {
+    const sign = t.amount < 0 ? -1 : 1;
+    const parts = [...rows.children].map((r) => ({ category_id: +r.querySelector("select").value, amount: sign * (parseMoney(r.querySelector("input").value) || 0) }))
+      .filter((x) => x.amount);
+    await api(`/api/transactions/${encodeURIComponent(t.id)}/split`, "POST", { parts });
+    closeSheet(); viewTx(true); toast(`Split into ${parts.length} parts.`);
+  });
+  openSheet(sheetHead(`Split ${titleCase(t.merchant)}`, `${shortDate(t.date)} · ${money(t.amount)}`), rows, left,
+    h("button", { class: "btn wide", onclick: () => addRow(null, 0) }, "Add another part"),
+    h("button", { class: "btn primary wide", onclick: save }, "Save split"));
 }
 
 const addTxSheet = run(async () => {
