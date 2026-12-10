@@ -8,7 +8,7 @@ from .categorize import COFFEE
 # The category a transaction counts toward: your pick > merchant rule > auto key
 EFFECTIVE = "COALESCE(t.category_id, r.category_id, k.category_id)"
 ON_BUDGET = "t.account_id NOT IN (SELECT id FROM accounts WHERE tracking = 1)"
-TX_JOIN = ("(SELECT * FROM transactions WHERE is_split = 0) t LEFT JOIN merchant_rules r ON r.merchant = t.merchant "
+TX_JOIN = ("(SELECT rowid AS rid, * FROM transactions WHERE is_split = 0) t LEFT JOIN merchant_rules r ON r.merchant = t.merchant "
            "LEFT JOIN category_keys k ON k.key = t.auto_key")
 
 

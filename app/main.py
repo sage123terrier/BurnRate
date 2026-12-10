@@ -627,7 +627,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         if q:
             sql += " AND (t.description LIKE ? OR t.merchant LIKE ? OR t.memo LIKE ? OR pn.name LIKE ?)"
             params += [f"%{q}%"] * 4
-        sql += " ORDER BY t.date DESC, t.id LIMIT ?"
+        sql += " ORDER BY t.date DESC, t.rid DESC LIMIT ?"
         params.append(max(1, min(limit, 5000)))
         rows = [dict(r) for r in conn.execute(sql, params)]
         if account_id and not (category_id or uncategorized or review or q):

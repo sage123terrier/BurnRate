@@ -55,7 +55,7 @@ async function api(path, method = "GET", body) {
 let toastTimer;
 function toast(msg, action, onAction) {
   const t = $("#toast");
-  t.replaceChildren(h("span", {}, msg), action && h("button", { onclick: () => { t.classList.add("out"); onAction(); } }, action));
+  t.replaceChildren(...[h("span", {}, msg), action ? h("button", { onclick: () => { t.classList.add("out"); onAction(); } }, action) : null].filter(Boolean));
   t.classList.remove("hidden"); void t.offsetWidth; t.classList.remove("out");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.add("out"), action ? 7000 : 3200);
