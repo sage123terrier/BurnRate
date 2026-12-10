@@ -559,7 +559,7 @@ const viewTx = run(async (rowsOnly = false) => {
     rows.map((t) => h("div", { class: "tx" + (f.sel.has(t.id) ? " sel" : "") },
       h("span", { class: "ck" }, h("input", { type: "checkbox", class: "cb", checked: f.sel.has(t.id), "aria-label": "Select", onchange: (e) => { e.target.checked ? f.sel.add(t.id) : f.sel.delete(t.id); viewTx(true); } })),
       h("span", { class: "muted" }, shortDate(t.date)), h("span", { style: "color:var(--text2)" }, t.last_four ? `${t.account} ··${t.last_four}` : t.account),
-      h("span", { style: "font-weight:500" }, titleCase(t.merchant)),
+      h("span", { style: "font-weight:500" }, payeeOf(t)),
       h("span", {}, tagFor(t)),
       h("span", {}, h("input", { class: "memo", value: t.memo || "", placeholder: "", "aria-label": "Memo", onchange: run(async (e) => { await api(`/api/transactions/${encodeURIComponent(t.id)}`, "PATCH", { memo: e.target.value }); }) })),
       h("span", { class: "r" }, t.amount < 0 ? money(-t.amount) : ""), h("span", { class: "r pos" }, t.amount > 0 ? money(t.amount) : ""),
@@ -579,7 +579,7 @@ const viewTx = run(async (rowsOnly = false) => {
     if (t.date !== last) { list.append(h("div", { class: "day" }, dayLabel(t.date))); last = t.date; }
     list.append(h("div", { class: "ptx" },
       h("div", { class: "av" }, t.merchant.replace(/[^A-Z0-9]/gi, "").slice(0, 1) || "?"),
-      h("div", { style: "flex:1;min-width:0" }, h("div", { class: "m" }, titleCase(t.merchant), t.status === "pending" ? h("span", { class: "badge" }, "Pending") : null),
+      h("div", { style: "flex:1;min-width:0" }, h("div", { class: "m" }, payeeOf(t), t.status === "pending" ? h("span", { class: "badge" }, "Pending") : null),
         h("div", { style: "margin-top:4px" }, tagFor(t))),
       h("div", { class: "num", style: `font-weight:600;${t.amount > 0 ? "color:var(--pos)" : ""}` }, (t.amount > 0 ? "+" : "") + money(t.amount))));
   }
@@ -591,6 +591,7 @@ const viewTx = run(async (rowsOnly = false) => {
 });
 
 const unsure = (t) => !!t.review;
+const payeeOf = (t) => t.payee_name || titleCase(t.merchant);
 
 // one-at-a-time review: Enter keeps the guess, 1-6 pick a common category, S skips, Esc stops
 async function reviewQueue(items) {
@@ -610,7 +611,7 @@ async function reviewQueue(items) {
     cur = items[i];
     const t = cur;
     picks = [...(t.category_id && byId[t.category_id] ? [byId[t.category_id]] : []), ...common.filter((c) => c.id !== t.category_id)].slice(0, 6);
-    openSheet(sheetHead(titleCase(t.merchant), `${i + 1} of ${items.length} · ${shortDate(t.date)} · ${money(t.amount)} · ${t.account}`),
+    openSheet(sheetHead(payeeOf(t), `${i + 1} of ${items.length} · ${shortDate(t.date)} · ${money(t.amount)} · ${t.account}`),
       t.description && t.description.toUpperCase() !== t.merchant ? h("p", { class: "muted" }, t.description) : null,
       t.category_id ? h("button", { class: "btn primary wide", onclick: keep(t) }, `Looks right: ${t.category}  (Enter)`) : null,
       h("div", { class: "opts" }, picks.map((c, k) => h("button", { class: "opt", onclick: pick(t, c) }, h("span", {}, c.name), h("span", { class: "muted" }, isDesk() ? String(k + 1) : "")))),
@@ -644,7 +645,7 @@ function pickerSheet(t, many = null) {
   const pick = (c) => run(async () => {
     const all = !many && always.getAttribute("aria-checked") === "true";
     for (const x of items) await api(`/api/transactions/${encodeURIComponent(x.id)}`, "PATCH", { category_id: c.id, apply_to_merchant: all });
-    closeSheet(); state.tx.sel.clear(); viewTx(true); toast(all ? `All ${titleCase(t.merchant)} charges now go to ${c.name}.` : `Moved to ${c.name}.`);
+    closeSheet(); state.tx.sel.clear(); viewTx(true); toast(all ? `All ${payeeOf(t)} charges now go to ${c.name}.` : `Moved to ${c.name}.`);
   });
   const opt = (c) => h("button", { class: "opt" + (t && c.id === t.category_id ? " on" : ""), "data-name": c.name.toLowerCase(), onclick: pick(c) },
     h("span", {}, c.name), t && c.id === t.category_id ? h("span", { "aria-hidden": "true" }, "✓") : null);
@@ -656,14 +657,19 @@ function pickerSheet(t, many = null) {
     list.querySelectorAll(".opt").forEach((o) => o.classList.toggle("hidden", !!q && !o.dataset.name.includes(q)));
     list.querySelectorAll(".optsec").forEach((sec) => sec.classList.toggle("hidden", !sec.querySelector(".opt:not(.hidden)")));
   } });
-  openSheet(sheetHead(many ? `Categorize ${many.length} transactions` : titleCase(t.merchant), many ? null : `${shortDate(t.date)} · ${money(t.amount)} · ${t.account}`),
+  openSheet(sheetHead(many ? `Categorize ${many.length} transactions` : payeeOf(t), many ? null : `${shortDate(t.date)} · ${money(t.amount)} · ${t.account}`),
     !many && unsure(t) && t.category_id ? h("button", { class: "btn primary wide", onclick: run(async () => {
       await api(`/api/transactions/${encodeURIComponent(t.id)}/confirm`, "POST"); closeSheet(); viewTx(true); toast(`Kept in ${t.category}.`);
     }) }, `Looks right: ${t.category}`) : null,
     search, list,
-    many ? null : h("div", { class: "li", style: "border-top:0" }, h("span", {}, `Always use for ${titleCase(t.merchant)}`), always),
+    many ? null : h("div", { class: "li", style: "border-top:0" }, h("span", {}, `Always use for ${payeeOf(t)}`), always),
     !many && !isDesk() ? h("input", { class: "field", placeholder: "Memo (optional)", value: t.memo || "", "aria-label": "Memo",
       onchange: run(async (e) => { await api(`/api/transactions/${encodeURIComponent(t.id)}`, "PATCH", { memo: e.target.value }); toast("Memo saved."); }) }) : null,
+    !many ? h("button", { class: "btn wide", onclick: run(async () => {
+      const name = prompt(`Show "${t.merchant}" as`, payeeOf(t));
+      if (name === null) return;
+      await api(`/api/payees/${encodeURIComponent(t.merchant)}`, "PUT", { name }); closeSheet(); viewTx(true); toast(name.trim() ? `Renamed to ${name.trim()}.` : "Name reset.");
+    }) }, "Rename payee") : null,
     !many && t.split_of ? h("button", { class: "btn wide", onclick: run(async () => {
       await api(`/api/transactions/${encodeURIComponent(t.split_of)}/split`, "DELETE"); closeSheet(); viewTx(true); toast("Split removed.");
     }) }, "Undo split") : null,
@@ -692,7 +698,7 @@ function splitSheet(t) {
     await api(`/api/transactions/${encodeURIComponent(t.id)}/split`, "POST", { parts });
     closeSheet(); viewTx(true); toast(`Split into ${parts.length} parts.`);
   });
-  openSheet(sheetHead(`Split ${titleCase(t.merchant)}`, `${shortDate(t.date)} · ${money(t.amount)}`), rows, left,
+  openSheet(sheetHead(`Split ${payeeOf(t)}`, `${shortDate(t.date)} · ${money(t.amount)}`), rows, left,
     h("button", { class: "btn wide", onclick: () => addRow(null, 0) }, "Add another part"),
     h("button", { class: "btn primary wide", onclick: save }, "Save split"));
 }
@@ -812,6 +818,22 @@ function trendRow(t) {
 }
 
 // ================================================================ accounts & settings
+const rulesSheet = run(async () => {
+  const rules = await api("/api/rules");
+  const again = () => rulesSheet();
+  openSheet(sheetHead("Payees & rules", `${rules.length} payee${rules.length === 1 ? "" : "s"}`),
+    rules.length ? rules.map((r) => h("div", { class: "li", style: "flex-wrap:wrap;gap:6px" },
+      h("div", { style: "flex:1;min-width:160px" }, h("div", {}, r.payee_name || titleCase(r.merchant)),
+        h("div", { class: "muted", style: "font-size:12px" }, `${r.merchant} · ${r.count} charge${r.count === 1 ? "" : "s"}` + (r.category ? ` · always ${r.category}` : ""))),
+      h("button", { class: "btn", onclick: run(async () => {
+        const name = prompt(`Show "${r.merchant}" as`, r.payee_name || titleCase(r.merchant));
+        if (name === null) return;
+        await api(`/api/payees/${encodeURIComponent(r.merchant)}`, "PUT", { name }); again();
+      }) }, "Rename"),
+      r.category ? h("button", { class: "btn", onclick: run(async () => { await api(`/api/rules/${encodeURIComponent(r.merchant)}`, "DELETE"); toast("Rule removed."); again(); }) }, "Remove rule") : null))
+    : h("p", { class: "muted" }, "No rules yet. Turn on \"Always use for…\" when you categorize a charge."));
+});
+
 const viewSettings = run(async () => {
   const [items, accounts] = await Promise.all([api("/api/items"), api("/api/accounts")]);
   state.accounts = accounts; renderSide();
@@ -838,6 +860,9 @@ const viewSettings = run(async () => {
               await api(`/api/items/${encodeURIComponent(it.id)}`, "DELETE"); viewSettings();
             }) }, "Remove")))),
         h("button", { class: "btn primary wide", style: "margin-top:12px", onclick: () => openPlaid() }, "+ Link a bank")),
+      h("section", { class: "card" }, h("div", { class: "sec" }, "Payees & rules"),
+        h("p", { class: "muted" }, "Renamed payees and \"Always for\" category rules."),
+        h("button", { class: "btn wide", onclick: rulesSheet }, "Manage payees & rules")),
       h("section", { class: "card" }, h("div", { class: "sec" }, "Notifications"),
         h("label", { class: "lbl", style: "text-transform:none;letter-spacing:0;font-size:13px;color:var(--text2)" }, "Tell me about"),
         h("select", { class: "field", onchange: (e) => save({ notify: e.target.value }) },

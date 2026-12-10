@@ -65,6 +65,10 @@ class ScheduledBody(BaseModel):
     memo: str | None = Field(default=None, max_length=200)
 
 
+class PayeeBody(BaseModel):
+    name: str = Field(max_length=80)
+
+
 class AmountBody(BaseModel):
     amount: float = Field(ge=-1e9, le=1e9)
 
@@ -372,6 +376,33 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
             raise HTTPException(400, str(exc))
         return budget.plan(conn, month_param(month))
 
+    # ---------- payees and rules ----------
+    @app.get("/api/rules", dependencies=auth)
+    def list_rules():
+        merchants = conn.execute(
+            "SELECT m.merchant, pn.name AS payee_name, r.category_id, c.name AS category, "
+            "(SELECT COUNT(*) FROM transactions t WHERE t.merchant = m.merchant AND t.is_split = 0) AS count "
+            "FROM (SELECT merchant FROM merchant_rules UNION SELECT merchant FROM payee_names) m "
+            "LEFT JOIN merchant_rules r ON r.merchant = m.merchant LEFT JOIN payee_names pn ON pn.merchant = m.merchant "
+            "LEFT JOIN categories c ON c.id = r.category_id ORDER BY COALESCE(pn.name, m.merchant)").fetchall()
+        return [dict(r) for r in merchants]
+
+    @app.put("/api/payees/{merchant}", dependencies=auth)
+    def rename_payee(merchant: str, body: PayeeBody):
+        name = body.name.strip()
+        if name:
+            conn.execute("INSERT INTO payee_names VALUES (?, ?) ON CONFLICT(merchant) DO UPDATE SET name = excluded.name", (merchant, name))
+        else:
+            conn.execute("DELETE FROM payee_names WHERE merchant = ?", (merchant,))
+        conn.commit()
+        return {"ok": True}
+
+    @app.delete("/api/rules/{merchant}", dependencies=auth)
+    def delete_rule(merchant: str):
+        conn.execute("DELETE FROM merchant_rules WHERE merchant = ?", (merchant,))
+        conn.commit()
+        return {"ok": True}
+
     # ---------- scheduled transactions ----------
     def _check_sched(body: ScheduledBody):
         if body.frequency not in schedule.FREQUENCIES:
@@ -504,7 +535,8 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         sql = (f"SELECT t.id, t.date, t.description, t.merchant, t.amount, t.status, t.memo, t.manual, t.split_of, "
                f"({budget.EFFECTIVE} IS NULL OR (t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL)) AS review, "
                f"{budget.EFFECTIVE} AS category_id, c.name AS category, c.kind, t.category_id IS NOT NULL AS edited, "
-               f"COALESCE(a.nickname, a.name) AS account, a.last_four, a.type AS account_type FROM {budget.TX_JOIN} JOIN accounts a ON a.id = t.account_id "
+               f"COALESCE(a.nickname, a.name) AS account, a.last_four, a.type AS account_type, pn.name AS payee_name "
+               f"FROM {budget.TX_JOIN} JOIN accounts a ON a.id = t.account_id LEFT JOIN payee_names pn ON pn.merchant = t.merchant "
                f"LEFT JOIN categories c ON c.id = {budget.EFFECTIVE} WHERE 1=1")
         params: list = []
         if month:
@@ -524,8 +556,8 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
             sql += " AND t.account_id = ?"
             params.append(account_id)
         if q:
-            sql += " AND (t.description LIKE ? OR t.merchant LIKE ? OR t.memo LIKE ?)"
-            params += [f"%{q}%"] * 3
+            sql += " AND (t.description LIKE ? OR t.merchant LIKE ? OR t.memo LIKE ? OR pn.name LIKE ?)"
+            params += [f"%{q}%"] * 4
         sql += " ORDER BY t.date DESC, t.id LIMIT ?"
         params.append(max(1, min(limit, 5000)))
         return [dict(r) for r in conn.execute(sql, params)]

@@ -477,3 +477,22 @@ def test_scheduled_transactions(env):
     sid = data["items"][0]["id"]
     client.delete(f"/api/scheduled/{sid}", headers=H)
     assert client.get("/api/scheduled").json()["items"] == []
+
+
+def test_payee_rename_and_rules(env):
+    client, *_ = env
+    login(client)
+    m = month()
+    ids = cat_ids(client)
+    tx = client.post("/api/transactions", headers=H, json={"date": m + "-03", "payee": "Sq *Blue Bottle 0423", "amount": -5}).json()["id"]
+    merchant = client.get(f"/api/transactions?month={m}").json()[0]["merchant"]
+    client.put(f"/api/payees/{merchant}", headers=H, json={"name": "Blue Bottle"})
+    client.patch(f"/api/transactions/{tx}", headers=H, json={"category_id": ids["Dining Out"], "apply_to_merchant": True})
+    row = client.get(f"/api/transactions?month={m}&q=blue bottle").json()[0]
+    assert row["payee_name"] == "Blue Bottle" and row["category"] == "Dining Out"
+    rules = client.get("/api/rules").json()
+    assert rules[0]["payee_name"] == "Blue Bottle" and rules[0]["category"] == "Dining Out"
+    client.delete(f"/api/rules/{merchant}", headers=H)
+    assert client.get("/api/rules").json()[0]["category_id"] is None
+    client.put(f"/api/payees/{merchant}", headers=H, json={"name": ""})
+    assert client.get("/api/rules").json() == []
