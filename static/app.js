@@ -542,6 +542,7 @@ const viewTx = run(async (rowsOnly = false) => {
       h("select", { class: "field", style: "width:auto;height:32px;font-size:13px", "aria-label": "Date range", onchange: (e) => { f.range = e.target.value; viewTx(); } },
         Object.entries(RANGES).map(([k, l]) => h("option", { value: k, selected: f.range === k }, l))),
       unc.length ? h("button", { class: "btn alert", onclick: () => { f.filter = f.filter === "review" ? "all" : "review"; viewTx(); } }, f.filter === "review" ? "Show all" : `${unc.length} to review`) : null,
+      unc.length ? h("button", { class: "btn primary", onclick: () => reviewQueue(unc) }, "Review one by one") : null,
       f.filter !== "all" && f.filter !== "review" ? h("button", { class: "btn", onclick: () => { f.filter = "all"; viewTx(); } }, "Clear filter ✕") : null,
       h("button", { class: "btn", onclick: run(async (e) => {
         const b = e.currentTarget; b.disabled = true; b.classList.add("spin"); b.lastChild.textContent = "Syncing…";
@@ -590,6 +591,45 @@ const viewTx = run(async (rowsOnly = false) => {
 });
 
 const unsure = (t) => !!t.review;
+
+// one-at-a-time review: Enter keeps the guess, 1-6 pick a common category, S skips, Esc stops
+async function reviewQueue(items) {
+  if (!state.cats) await loadCats();
+  const recent = await api("/api/transactions?days=120&limit=1000");
+  const counts = {};
+  for (const r of recent) if (r.category_id && r.kind === "budget") counts[r.category_id] = (counts[r.category_id] || 0) + 1;
+  const byId = Object.fromEntries(state.cats.categories.map((c) => [c.id, c]));
+  const common = Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([id]) => byId[id]).filter((c) => c && !c.hidden);
+  let i = 0, done = 0;
+  const finish = () => { document.removeEventListener("keydown", onKey); closeSheet(); viewTx(true); if (done) toast(`Reviewed ${done}.`); };
+  const advance = () => { i++; i < items.length ? show() : finish(); };
+  const keep = (t) => run(async () => { await api(`/api/transactions/${encodeURIComponent(t.id)}/confirm`, "POST"); done++; advance(); });
+  const pick = (t, c) => run(async () => { await api(`/api/transactions/${encodeURIComponent(t.id)}`, "PATCH", { category_id: c.id }); done++; advance(); });
+  let picks = [], cur = null;
+  function show() {
+    cur = items[i];
+    const t = cur;
+    picks = [...(t.category_id && byId[t.category_id] ? [byId[t.category_id]] : []), ...common.filter((c) => c.id !== t.category_id)].slice(0, 6);
+    openSheet(sheetHead(titleCase(t.merchant), `${i + 1} of ${items.length} · ${shortDate(t.date)} · ${money(t.amount)} · ${t.account}`),
+      t.description && t.description.toUpperCase() !== t.merchant ? h("p", { class: "muted" }, t.description) : null,
+      t.category_id ? h("button", { class: "btn primary wide", onclick: keep(t) }, `Looks right: ${t.category}  (Enter)`) : null,
+      h("div", { class: "opts" }, picks.map((c, k) => h("button", { class: "opt", onclick: pick(t, c) }, h("span", {}, c.name), h("span", { class: "muted" }, isDesk() ? String(k + 1) : "")))),
+      h("div", { class: "row2" },
+        h("button", { class: "btn", onclick: () => { document.removeEventListener("keydown", onKey); pickerSheet(t); } }, "Other category…"),
+        h("button", { class: "btn", onclick: advance }, "Skip (S)")),
+      h("button", { class: "btn wide", onclick: finish }, "Done for now"));
+  }
+  function onKey(e) {
+    if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) || !cur) return;
+    if (e.key === "Escape") return finish();
+    if (e.key === "Enter" && cur.category_id) { e.preventDefault(); return keep(cur)(); }
+    if (e.key.toLowerCase() === "s") return advance();
+    const n = +e.key;
+    if (n >= 1 && n <= picks.length) pick(cur, picks[n - 1])();
+  }
+  document.addEventListener("keydown", onKey);
+  show();
+}
 function tagFor(t) {
   if (!t.category_id) return h("button", { class: "tag none", onclick: () => pickerSheet(t) }, "Needs a category");
   return h("button", { class: "tag" + (unsure(t) ? " guess" : ""), title: unsure(t) ? "Best guess. Tap to confirm or change." : null, onclick: () => pickerSheet(t) },
