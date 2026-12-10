@@ -7,6 +7,7 @@ from .categorize import COFFEE
 
 # The category a transaction counts toward: your pick > merchant rule > auto key
 EFFECTIVE = "COALESCE(t.category_id, r.category_id, k.category_id)"
+ON_BUDGET = "t.account_id NOT IN (SELECT id FROM accounts WHERE tracking = 1)"
 TX_JOIN = ("(SELECT * FROM transactions WHERE is_split = 0) t LEFT JOIN merchant_rules r ON r.merchant = t.merchant "
            "LEFT JOIN category_keys k ON k.key = t.auto_key")
 
@@ -187,14 +188,45 @@ def plan(conn: sqlite3.Connection, month: str) -> dict:
     assigned_future = sum(v for (m, _), v in assigned.items() if m > month)
     over_last = data["cash_over"].get(prev, 0.0)
     note = conn.execute("SELECT note FROM month_notes WHERE month = ?", (month,)).fetchone()
-    uncategorized = conn.execute(f"SELECT COUNT(*) FROM {TX_JOIN} WHERE {EFFECTIVE} IS NULL OR "
-                                 "(t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL)").fetchone()[0]
+    uncategorized = conn.execute(f"SELECT COUNT(*) FROM {TX_JOIN} WHERE {ON_BUDGET} AND ({EFFECTIVE} IS NULL OR "
+                                 "(t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL))").fetchone()[0]
     return {"month": month, "ready_to_assign": r2(rta), "groups": groups_out, "uncategorized": uncategorized,
+            "age_of_money": age_of_money(conn),
             "summary": {"left_over": r2(rta - income_this + assigned_this + assigned_future + over_last), "income": r2(income_this),
                         "assigned": r2(assigned_this), "assigned_future": r2(assigned_future), "overspent_last": r2(over_last)},
             "auto_totals": {k: r2(v) for k, v in auto_totals.items()}, "note": note["note"] if note else "",
             "can_undo": bool(conn.execute("SELECT 1 FROM moves WHERE undone = 0 LIMIT 1").fetchone()),
             "can_redo": bool(conn.execute("SELECT 1 FROM moves WHERE undone = 1 LIMIT 1").fetchone())}
+
+
+def age_of_money(conn: sqlite3.Connection, last: int = 10) -> int | None:
+    """YNAB-style: how many days old the dollars in your last few outflows were (first in, first out)."""
+    rows = conn.execute(
+        f"SELECT t.date, t.amount, c.kind FROM {TX_JOIN} JOIN accounts a ON a.id = t.account_id "
+        f"LEFT JOIN categories c ON c.id = {EFFECTIVE} WHERE a.tracking = 0 AND COALESCE(c.kind, 'budget') != 'transfer' "
+        "AND COALESCE(t.status, 'posted') != 'pending' ORDER BY t.date, t.amount DESC").fetchall()
+    inflows: list[list] = []  # [date, remaining]
+    ages: list[tuple[float, float]] = []  # (age in days, amount)
+    i = 0
+    for r in rows:
+        if r["kind"] == "income" and r["amount"] > 0:
+            inflows.append([date.fromisoformat(r["date"]), r["amount"]])
+        elif r["amount"] < 0 and r["kind"] != "income":
+            need, spent_on, weighted = -r["amount"], date.fromisoformat(r["date"]), 0.0
+            out_amt = need
+            while need > 0.004 and i < len(inflows):
+                take = min(need, inflows[i][1])
+                weighted += take * (spent_on - inflows[i][0]).days
+                inflows[i][1] -= take
+                need -= take
+                if inflows[i][1] <= 0.004:
+                    i += 1
+            if out_amt - need > 0.004:
+                ages.append((weighted / (out_amt - need), out_amt - need))
+    if not ages:
+        return None
+    recent = ages[-last:]
+    return round(sum(a * w for a, w in recent) / sum(w for _, w in recent))
 
 
 def _target(c, month: str, assigned: float, available: float, start: float) -> tuple[float, float]:
@@ -324,7 +356,7 @@ def reports(conn: sqlite3.Connection, span: str = "year") -> dict:
     start = {"month": today.replace(day=1), "year": today.replace(month=1, day=1)}.get(span, date(2000, 1, 1))
     rows = conn.execute(
         f"SELECT t.date, t.amount, t.merchant, c.name cname, c.kind, {EFFECTIVE} cid FROM {TX_JOIN} "
-        "LEFT JOIN categories c ON c.id = " + EFFECTIVE + " WHERE t.date >= ? ORDER BY t.date", (start.isoformat(),)).fetchall()
+        "LEFT JOIN categories c ON c.id = " + EFFECTIVE + f" WHERE t.date >= ? AND {ON_BUDGET} ORDER BY t.date", (start.isoformat(),)).fetchall()
     spend_rows = [x for x in rows if x["kind"] in ("budget", None) and x["amount"] < 0]
     spent = -sum(x["amount"] for x in spend_rows)
     income = sum(x["amount"] for x in rows if x["kind"] == "income")
@@ -338,7 +370,7 @@ def reports(conn: sqlite3.Connection, span: str = "year") -> dict:
     inout = {add_months(first12, i): [0.0, 0.0] for i in range(12)}
     for x in conn.execute(f"SELECT substr(t.date,1,7) m, c.kind, SUM(CASE WHEN t.amount<0 THEN -t.amount ELSE 0 END) o, "
                           f"SUM(t.amount) s FROM {TX_JOIN} LEFT JOIN categories c ON c.id = {EFFECTIVE} "
-                          "WHERE t.date >= ? GROUP BY m, c.kind", (first12 + "-01",)):
+                          f"WHERE t.date >= ? AND {ON_BUDGET} GROUP BY m, c.kind", (first12 + "-01",)):
         if x["m"] in inout:
             if x["kind"] == "income":
                 inout[x["m"]][0] += x["s"]
@@ -362,8 +394,9 @@ def reports(conn: sqlite3.Connection, span: str = "year") -> dict:
     top = sorted(merchants.items(), key=lambda kv: -kv[1][1])[:6]
 
     # net worth: today's balances, walked back through monthly cash flow
-    bal = conn.execute("SELECT COALESCE(SUM(CASE WHEN type IN ('credit','loan') THEN -balance ELSE balance END), 0) FROM accounts "
-                       "WHERE balance IS NOT NULL").fetchone()[0]
+    bal = conn.execute("SELECT COALESCE(SUM(CASE WHEN a.balance IS NULL THEN (SELECT COALESCE(SUM(amount), 0) FROM transactions "
+                       "WHERE account_id = a.id AND is_split = 0) WHEN a.type IN ('credit','loan') THEN -a.balance ELSE a.balance END), 0) "
+                       "FROM accounts a").fetchone()[0]
     flows = dict(conn.execute("SELECT substr(date,1,7), SUM(amount) FROM transactions WHERE date >= ? AND is_split = 0 GROUP BY 1", (first12 + "-01",)).fetchall())
     nw, running = [], bal
     for m in reversed(list(inout)):
@@ -376,7 +409,7 @@ def reports(conn: sqlite3.Connection, span: str = "year") -> dict:
     first7 = add_months(this_month(), -6)
     tr = defaultdict(lambda: defaultdict(float))
     for x in conn.execute(f"SELECT substr(t.date,1,7) m, c.name n, -SUM(t.amount) s FROM {TX_JOIN} LEFT JOIN categories c ON c.id = {EFFECTIVE} "
-                          "WHERE t.date >= ? AND t.amount < 0 AND (c.kind = 'budget') GROUP BY m, n", (first7 + "-01",)):
+                          f"WHERE t.date >= ? AND t.amount < 0 AND (c.kind = 'budget') AND {ON_BUDGET} GROUP BY m, n", (first7 + "-01",)):
         tr[x["n"]][x["m"]] = x["s"]
     trends = [{"name": n, "values": [r2(tr[n][add_months(first7, i)]) for i in range(7)]} for n in top_cats if n in tr]
 

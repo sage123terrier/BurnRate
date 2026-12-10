@@ -602,7 +602,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
                           account_id: str | None = None, q: str | None = None, month: str | None = None,
                           limit: int = 400):
         sql = (f"SELECT t.id, t.date, t.description, t.merchant, t.amount, t.status, t.memo, t.manual, t.split_of, t.reconciled, "
-               f"({budget.EFFECTIVE} IS NULL OR (t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL)) AS review, "
+               f"(a.tracking = 0 AND ({budget.EFFECTIVE} IS NULL OR (t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL))) AS review, "
                f"{budget.EFFECTIVE} AS category_id, c.name AS category, c.kind, t.category_id IS NOT NULL AS edited, "
                f"COALESCE(a.nickname, a.name) AS account, a.last_four, a.type AS account_type, pn.name AS payee_name "
                f"FROM {budget.TX_JOIN} JOIN accounts a ON a.id = t.account_id LEFT JOIN payee_names pn ON pn.merchant = t.merchant "
@@ -617,7 +617,7 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         if uncategorized:
             sql += f" AND {budget.EFFECTIVE} IS NULL"
         if review:
-            sql += f" AND ({budget.EFFECTIVE} IS NULL OR (t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL))"
+            sql += f" AND a.tracking = 0 AND ({budget.EFFECTIVE} IS NULL OR (t.needs_review = 1 AND t.category_id IS NULL AND r.category_id IS NULL))"
         if category_id:
             sql += f" AND {budget.EFFECTIVE} = ?"
             params.append(category_id)

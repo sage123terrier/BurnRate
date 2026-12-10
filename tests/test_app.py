@@ -539,3 +539,15 @@ def test_weekly_and_yearly_targets(env):
     cats = {c["name"]: c for g in client.get(f"/api/plan?month={m}").json()["groups"] for c in g["categories"]}
     assert cats["Groceries"]["needed"] == 100 * weeks
     assert cats["Travel"]["needed"] == 300
+
+
+def test_age_of_money(env):
+    client, *_ = env
+    login(client)
+    ids = cat_ids(client)
+    m = month()
+    prev = budget.add_months(m, -1)
+    client.post("/api/transactions", headers=H, json={"date": prev + "-01", "payee": "Paycheck", "amount": 100, "category_id": ids["Ready to Assign"]})
+    client.post("/api/transactions", headers=H, json={"date": prev + "-11", "payee": "Food", "amount": -50, "category_id": ids["Groceries"]})
+    client.post("/api/transactions", headers=H, json={"date": prev + "-21", "payee": "Food", "amount": -50, "category_id": ids["Groceries"]})
+    assert client.get(f"/api/plan?month={m}").json()["age_of_money"] == 15
