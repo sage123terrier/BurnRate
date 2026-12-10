@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS assignments (
   month TEXT NOT NULL, category_id INTEGER NOT NULL REFERENCES categories(id), amount REAL NOT NULL,
   PRIMARY KEY (month, category_id));
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS scheduled (
+  id INTEGER PRIMARY KEY, payee TEXT NOT NULL, amount REAL NOT NULL, category_id INTEGER REFERENCES categories(id),
+  next_date TEXT NOT NULL, frequency TEXT NOT NULL DEFAULT 'monthly', memo TEXT);
 CREATE TABLE IF NOT EXISTS month_notes (month TEXT PRIMARY KEY, note TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS moves (                  -- assignment history for undo/redo and "Recent moves"
   id INTEGER PRIMARY KEY, batch INTEGER NOT NULL, at TEXT NOT NULL DEFAULT (datetime('now')), label TEXT NOT NULL,

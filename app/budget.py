@@ -129,6 +129,8 @@ def plan(conn: sqlite3.Connection, month: str) -> dict:
         cell = cells.get((m, cid))
         return max(0.0, -cell["activity"]) if cell else 0.0
 
+    from .schedule import due_by_category
+    due = due_by_category(conn, month)
     groups_out = []
     auto_totals = defaultdict(float)
     for g in conn.execute("SELECT * FROM groups ORDER BY sort, id").fetchall():
@@ -163,7 +165,8 @@ def plan(conn: sqlite3.Connection, month: str) -> dict:
             rows.append({"id": cid, "name": c["name"], "kind": c["kind"], "hidden": bool(c["hidden"]),
                          "assigned": r2(cell["assigned"]), "activity": r2(cell["activity"]), "available": r2(av),
                          "needed": r2(need), "progress": progress, "status": status, "overfunded": overfunded,
-                         "snoozed": snoozed, "note": c["note"] or "", "account_id": c["account_id"],
+                         "snoozed": snoozed, "note": c["note"] or "",
+                         "upcoming": r2(due.get(cid, 0.0)), "upcoming_short": r2(max(0.0, due.get(cid, 0.0) - max(av, 0.0))), "account_id": c["account_id"],
                          "target": {"type": c["target_type"], "amount": c["target_amount"], "date": c["target_date"]} if c["target_type"] else None,
                          "auto": {k: r2(v) for k, v in auto.items()}})
         if not rows and g["system"]:
@@ -291,6 +294,7 @@ def delete_category(conn: sqlite3.Connection, cid: int, move_to: int) -> None:
     conn.execute("UPDATE transactions SET category_id = ? WHERE category_id = ?", (move_to, cid))
     conn.execute("UPDATE merchant_rules SET category_id = ? WHERE category_id = ?", (move_to, cid))
     conn.execute("UPDATE category_keys SET category_id = ? WHERE category_id = ?", (move_to, cid))
+    conn.execute("UPDATE scheduled SET category_id = ? WHERE category_id = ?", (move_to, cid))
     for row in conn.execute("SELECT month, amount FROM assignments WHERE category_id = ?", (cid,)).fetchall():
         _write(conn, row["month"], move_to, get_assigned(conn, row["month"], move_to) + row["amount"])
     conn.execute("DELETE FROM assignments WHERE category_id = ?", (cid,))

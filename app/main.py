@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import budget, notify
+from . import budget, notify, schedule
 from . import db as dbmod
 from .budget import r2
 from .config import ROOT, Settings, load_settings
@@ -54,6 +54,15 @@ class LoginBody(BaseModel):
 class LinkBody(BaseModel):
     public_token: str = Field(min_length=5, max_length=500)
     institution: str = Field(default="Bank", max_length=200)
+
+
+class ScheduledBody(BaseModel):
+    payee: str = Field(min_length=1, max_length=80)
+    amount: float = Field(ge=-1e9, le=1e9)
+    category_id: int | None = None
+    next_date: date
+    frequency: str = "monthly"
+    memo: str | None = Field(default=None, max_length=200)
 
 
 class AmountBody(BaseModel):
@@ -362,6 +371,43 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         return budget.plan(conn, month_param(month))
+
+    # ---------- scheduled transactions ----------
+    def _check_sched(body: ScheduledBody):
+        if body.frequency not in schedule.FREQUENCIES:
+            raise HTTPException(400, "Unknown frequency")
+        if body.category_id is not None and not conn.execute("SELECT 1 FROM categories WHERE id = ?", (body.category_id,)).fetchone():
+            raise HTTPException(400, "Unknown category")
+
+    @app.get("/api/scheduled", dependencies=auth)
+    def list_scheduled(days: int = 45):
+        schedule.roll_forward(conn)
+        items = [dict(r) for r in conn.execute("SELECT s.*, c.name AS category FROM scheduled s LEFT JOIN categories c "
+                                               "ON c.id = s.category_id ORDER BY s.next_date, s.payee")]
+        today = date.today()
+        return {"items": items, "upcoming": schedule.upcoming(conn, today, today + timedelta(days=max(1, min(days, 400))))}
+
+    @app.post("/api/scheduled", dependencies=auth)
+    def add_scheduled(body: ScheduledBody):
+        _check_sched(body)
+        cur = conn.execute("INSERT INTO scheduled (payee, amount, category_id, next_date, frequency, memo) VALUES (?, ?, ?, ?, ?, ?)",
+                           (body.payee, r2(body.amount), body.category_id, body.next_date.isoformat(), body.frequency, body.memo))
+        conn.commit()
+        return {"id": cur.lastrowid}
+
+    @app.put("/api/scheduled/{sid}", dependencies=auth)
+    def edit_scheduled(sid: int, body: ScheduledBody):
+        _check_sched(body)
+        conn.execute("UPDATE scheduled SET payee = ?, amount = ?, category_id = ?, next_date = ?, frequency = ?, memo = ? WHERE id = ?",
+                     (body.payee, r2(body.amount), body.category_id, body.next_date.isoformat(), body.frequency, body.memo, sid))
+        conn.commit()
+        return {"ok": True}
+
+    @app.delete("/api/scheduled/{sid}", dependencies=auth)
+    def delete_scheduled(sid: int):
+        conn.execute("DELETE FROM scheduled WHERE id = ?", (sid,))
+        conn.commit()
+        return {"ok": True}
 
     @app.post("/api/undo", dependencies=auth)
     def undo():

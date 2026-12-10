@@ -38,7 +38,7 @@ function s(tag, attrs, ...kids) {
 }
 const ICON = {
   left: "M15 18l-6-6 6-6", right: "M9 18l6-6-6-6", undo: "M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3", redo: "M15 14l5-5-5-5M20 9H10a6 6 0 0 0 0 12h3",
-  clock: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2", sync: "M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5", down: "M6 9l6 6 6-6", close: "M6 6l12 12M18 6L6 18", menu: "M4 6h16M7 12h10M10 18h4",
+  cal: "M4 6h16v14H4zM4 10h16M8 3v4M16 3v4", clock: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2", sync: "M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5", down: "M6 9l6 6 6-6", close: "M6 6l12 12M18 6L6 18", menu: "M4 6h16M7 12h10M10 18h4",
   plan: "M3 7a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3zM3 10h18M9 10v10", tx: "M4 6h16M4 12h16M4 18h10",
   reports: "M4 20V10M10 20V4M16 20v-7M22 20H2", gear: "M3 8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18",
 };
@@ -187,6 +187,7 @@ function drawPlan() {
     h("div", { style: "display:flex;gap:2px" },
       h("button", { class: "ib", "aria-label": "Undo", title: "Undo (Ctrl+Z)", disabled: !p.can_undo, onclick: undo }, icon("undo")),
       h("button", { class: "ib desk-only", "aria-label": "Redo", title: "Redo (Ctrl+Shift+Z)", disabled: !p.can_redo, onclick: redo }, icon("redo")),
+      h("button", { class: "ib", "aria-label": "Upcoming bills", title: "Upcoming bills", onclick: scheduledSheet }, icon("cal")),
       h("button", { class: "ib desk-only", "aria-label": "Recent moves", title: "Recent moves", onclick: movesSheet }, icon("clock")),
       h("button", { class: "ib phone-only", "aria-label": "Month summary and auto-assign", onclick: summarySheet }, icon("menu"))));
 
@@ -281,6 +282,7 @@ function planRow(c, gid, idx = 0) {
   if (c.status === "over") sub = h("div", { class: "sub over" }, "Overspent. Cover it from another category.");
   else if (c.status === "credit") sub = h("div", { class: "sub warn" }, "Overspent on credit. Adds to your card balance.");
   else if (c.needed > 0) sub = h("div", { class: "sub warn" }, `${money(c.needed)} more needed`);
+  else if (c.upcoming_short > 0) sub = h("div", { class: "sub warn" }, `${money(c.upcoming)} due this month, ${money(c.upcoming_short)} short`);
   else if (c.snoozed) sub = h("div", { class: "sub muted" }, "Target snoozed this month");
   else if (t && t.type === "by_date") sub = h("div", { class: "sub muted" }, `${money(c.available)} of ${money(t.amount)} by ${monthName(t.date.slice(0, 7))}`);
   const barColor = c.status === "over" ? "var(--over)" : c.needed > 0 || c.status === "credit" ? "var(--warn)" : "var(--pos)";
@@ -298,6 +300,7 @@ function planRow(c, gid, idx = 0) {
   else if (c.status === "over") { cap = `Overspent by ${money(-c.available)}`; capCls = "over"; }
   else if (c.status === "credit") { cap = `Overspent on credit by ${money(-c.available)}`; capCls = "warn"; }
   else if (c.needed > 0) { cap = `${money(c.needed)} more needed` + (spent ? ` · spent ${money(spent)}` : ""); capCls = "warn"; }
+  else if (c.upcoming_short > 0) { cap = `${money(c.upcoming_short)} short for upcoming bills`; capCls = "warn"; }
   else if (c.snoozed) cap = "Target snoozed this month";
   else if (t && t.type === "by_date") cap = `${money(c.available)} of ${money(t.amount)} · by ${monthName(t.date.slice(0, 7))}`;
   else if (c.available > 0) cap = (t ? "Funded" : "Available") + (spent ? ` · spent ${money(spent)} of ${money(pool)}` : "");
@@ -380,6 +383,36 @@ const movesSheet = run(async () => {
     moves.length ? h("div", { class: "box" }, moves.map((m) => h("div", { class: "line", style: m.undone ? "opacity:.45" : "" },
       h("span", { style: "min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, `${m.label} · ${m.names || ""}`),
       h("span", {}, `${monthName(m.month, "mon")} ${m.delta >= 0 ? "+" : ""}${money(m.delta)}`)))) : h("p", { class: "muted" }, "Nothing yet."));
+});
+
+const FREQ = [["monthly", "Monthly"], ["weekly", "Weekly"], ["biweekly", "Every 2 weeks"], ["yearly", "Yearly"], ["once", "Once"]];
+const scheduledSheet = run(async () => {
+  if (!state.cats) await loadCats();
+  const data = await api("/api/scheduled?days=45");
+  const cats = state.cats.categories.filter((c) => (c.kind === "budget" && !c.hidden) || c.kind === "income");
+  const payee = h("input", { class: "field", placeholder: "Payee, e.g. Rent" });
+  const amt = h("input", { class: "field num", inputmode: "decimal", placeholder: "Amount" });
+  const dir = h("select", { class: "field" }, h("option", { value: "-1" }, "Outflow"), h("option", { value: "1" }, "Inflow"));
+  const cat = h("select", { class: "field" }, h("option", { value: "" }, "No category"), cats.map((c) => h("option", { value: c.id }, c.name)));
+  const when = h("input", { class: "field", type: "date", value: new Date().toISOString().slice(0, 10) });
+  const freq = h("select", { class: "field" }, FREQ.map(([v, l]) => h("option", { value: v }, l)));
+  const add = run(async () => {
+    const amount = Math.abs(parseMoney(amt.value)) * +dir.value;
+    if (!payee.value.trim() || !amount) return toast("Add a payee and an amount.");
+    await api("/api/scheduled", "POST", { payee: payee.value.trim(), amount, category_id: cat.value ? +cat.value : null, next_date: when.value, frequency: freq.value });
+    toast("Scheduled."); scheduledSheet(); if (state.view === "plan") { await refreshPlan(); drawPlan(); }
+  });
+  const del = (id) => run(async () => { await api(`/api/scheduled/${id}`, "DELETE"); scheduledSheet(); if (state.view === "plan") { await refreshPlan(); drawPlan(); } });
+  const fl = Object.fromEntries(FREQ);
+  openSheet(sheetHead("Upcoming bills", "Next 45 days. Forecasts only; your bank brings in the real charges."),
+    data.upcoming.length ? h("div", { class: "box" }, data.upcoming.map((u) => h("div", { class: "line" },
+      h("span", {}, `${shortDate(u.date)} · ${u.payee}` + (u.category ? ` · ${u.category}` : "")), h("span", {}, money(u.amount))))) : h("p", { class: "muted" }, "Nothing scheduled yet."),
+    data.items.length ? h("label", { class: "lbl", style: "margin-top:10px" }, "Schedules") : null,
+    data.items.map((s) => h("div", { class: "li" }, h("span", {}, `${s.payee} · ${money(s.amount)} · ${fl[s.frequency]} · next ${shortDate(s.next_date)}`),
+      h("button", { class: "btn", onclick: del(s.id) }, "Remove"))),
+    h("label", { class: "lbl", style: "margin-top:10px" }, "Add a schedule"),
+    payee, h("div", { class: "row2" }, amt, dir), cat, h("div", { class: "row2" }, when, freq),
+    h("button", { class: "btn primary wide", onclick: add }, "Add"));
 });
 
 function inspector(c) {

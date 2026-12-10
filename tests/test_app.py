@@ -450,3 +450,30 @@ def test_split_transaction(env):
     client.delete(f"/api/transactions/{tx}/split", headers=H)
     rows = client.get(f"/api/transactions?month={m}").json()
     assert [r["amount"] for r in rows] == [-100]
+
+
+def test_scheduled_transactions(env):
+    from datetime import date
+    from app import schedule
+    client, *_ = env
+    login(client)
+    ids = cat_ids(client)
+    assert [d.isoformat() for d in schedule.occurrences("2026-01-31", "monthly", date(2026, 1, 1), date(2026, 4, 30))] == \
+        ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"]
+    m = month()
+    y, mo = map(int, m.split("-"))
+    import calendar
+    last = f"{m}-{calendar.monthrange(y, mo)[1]:02d}"
+    assert client.post("/api/scheduled", headers=H, json={"payee": "Netflix", "amount": -15.99, "category_id": ids["Subscriptions"],
+                                                           "next_date": last, "frequency": "monthly"}).status_code == 200
+    assert client.post("/api/scheduled", headers=H, json={"payee": "X", "amount": -1, "next_date": last, "frequency": "daily"}).status_code == 400
+    data = client.get("/api/scheduled").json()
+    assert data["items"][0]["payee"] == "Netflix" and data["upcoming"][0]["date"] == last
+    cats = {c["name"]: c for g in client.get(f"/api/plan?month={m}").json()["groups"] for c in g["categories"]}
+    assert cats["Subscriptions"]["upcoming"] == 15.99 and cats["Subscriptions"]["upcoming_short"] == 15.99
+    client.put(f"/api/plan/{m}/{ids['Subscriptions']}", headers=H, json={"amount": 20})
+    cats = {c["name"]: c for g in client.get(f"/api/plan?month={m}").json()["groups"] for c in g["categories"]}
+    assert cats["Subscriptions"]["upcoming_short"] == 0
+    sid = data["items"][0]["id"]
+    client.delete(f"/api/scheduled/{sid}", headers=H)
+    assert client.get("/api/scheduled").json()["items"] == []
