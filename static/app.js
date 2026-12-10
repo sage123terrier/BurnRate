@@ -396,7 +396,7 @@ function inspector(c) {
   const syncT = () => dateWrap.classList.toggle("hidden", ttype.value !== "by_date");
   ttype.onchange = syncT; syncT();
   const moveAmt = h("input", { class: "field num", inputmode: "decimal", placeholder: "Amount", value: c.available < 0 ? (-c.available).toFixed(2) : "" });
-  const moveOther = h("select", { class: "field" }, h("option", { value: "" }, "Ready to Assign"), others.map((o) => h("option", { value: o.id }, `${o.name} (${money(o.available)})`)));
+  const moveOther = h("select", { class: "field" }, h("option", { value: "" }, "Ready to Assign"), [...others].sort((a, b) => b.available - a.available).map((o, i) => h("option", { value: o.id, selected: c.available < 0 && i === 0 && o.available >= -c.available }, `${o.name} (${money(o.available)})`)));
   const move = (dir) => run(async () => {
     const amount = parseMoney(moveAmt.value), other = moveOther.value ? +moveOther.value : null;
     if (amount <= 0) return toast("Enter an amount.");
