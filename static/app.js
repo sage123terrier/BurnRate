@@ -310,11 +310,11 @@ function planRow(c, gid, idx = 0) {
   else if (c.snoozed) cap = "Target snoozed this month";
   else if (t && t.type === "by_date") cap = `${money(c.available)} of ${money(t.amount)} · by ${monthName(t.date.slice(0, 7))}`;
   else if (c.available > 0) cap = (t ? "Funded" : "Available") + (spent ? ` · spent ${money(spent)} of ${money(pool)}` : "");
-  else cap = spent ? `Spent ${money(spent)}` : "Nothing assigned";
-  const fill = c.status === "over" ? "var(--over)" : c.status === "credit" || c.needed > 0 ? "var(--warn)" : c.available > 0 ? "var(--pos)" : "transparent";
-  const spentPct = c.available > 0 && pool ? Math.round(spent / pool * 100) : 0;
+  else cap = spent ? `All spent · ${money(spent)}` : "Nothing assigned";
+  const fill = c.status === "over" ? "var(--over)" : c.status === "credit" || c.needed > 0 ? "var(--warn)" : c.available > 0 || spent > 0 ? "var(--pos)" : "transparent";
+  const spentPct = c.available > 0 && pool ? Math.round(spent / pool * 100) : Math.abs(c.available) < 0.005 && spent > 0 ? 100 : 0;
   const meta = h("div", { class: "pmeta phone-only" },
-    h("div", { class: "pbar", style: `background:${c.available > 0 || c.available < 0 ? fill : "#26231F"}` }, h("div", slide(spentPct, prev?.sp))),
+    h("div", { class: "pbar", style: `background:${fill === "transparent" ? "#26231F" : fill}` }, h("div", slide(spentPct, prev?.sp))),
     h("div", { class: "pcap " + capCls }, cap));
   const changed = prev && Math.abs(prev.av - c.available) > 0.004;
   (state.next ||= {})[c.id] = { pw, sp: spentPct, av: c.available };
@@ -875,6 +875,8 @@ const viewReports = run(async () => {
   const rest = r.by_category.slice(4).reduce((a, c) => a + c.total, 0);
   if (rest > 0) cats.push({ name: "Everything else", total: rest });
   const f = r.facts;
+  const favorite = [...r.merchants].sort((a, b) => b.visits - a.visits)[0];
+  const bigDay = Object.entries(r.daily).sort((a, b) => b[1] - a[1])[0];
   $("#view").replaceChildren(
     h("div", { class: "bar-top", style: "justify-content:space-between" }, h("h1", {}, "Reports"),
       h("div", { class: "tabsrow" }, [["month", "This month"], ["year", "This year"], ["all", "All time"]].map(([k, l]) => h("button", { class: "tabb" + (state.span === k ? " on" : ""), onclick: () => { state.span = k; viewReports(); } }, l)))),
@@ -890,18 +892,19 @@ const viewReports = run(async () => {
         cats.map((c, i) => h("div", { class: "legend" }, h("span", { class: "dot", style: `background:${ramp[i]}` }), h("span", { style: "flex:1" }, c.name),
           h("span", { class: "muted" }, r.spent ? Math.round(c.total / r.spent * 100) + "%" : ""), h("b", { class: "num", style: "width:70px;text-align:right" }, short(c.total))))),
       h("section", { class: "card", style: "flex:2 1 520px" }, h("div", { style: "display:flex;justify-content:space-between" }, h("h2", {}, "Every day"), h("span", { class: "small muted" }, "brighter = more spent")), heatmap(r.daily, r.start)),
-      h("section", { class: "card" }, h("h2", {}, "By day of the week"), weekdayChart(r.weekday, acc), f.priciest_day ? h("div", { class: "small muted", style: "margin-top:10px" }, `${f.priciest_day} cost you the most.`) : null),
+      h("section", { class: "card" }, h("h2", {}, "Average day of the week"), h("div", { class: "small muted" }, "What a typical Monday, Tuesday… costs you"), weekdayChart(r.weekday, acc),
+        f.priciest_day ? h("div", { class: "small muted", style: "margin-top:10px" }, `You spend the most on ${f.priciest_day}: about ${money(Math.max(...r.weekday))} on a typical one.`) : null),
       h("section", { class: "card" }, h("h2", {}, "Net worth"), netWorthBars(r.net_worth_series)),
-      h("section", { class: "card" }, h("h2", {}, "Category trends"), r.trends.length ? r.trends.map(trendRow) : h("p", { class: "muted small" }, "Needs a couple of months of data.")),
+      h("section", { class: "card" }, h("h2", {}, "Category trends"), h("div", { class: "small muted" }, "Last month vs. your usual month"), r.trends.length ? r.trends.map(trendRow) : h("p", { class: "muted small" }, "Needs a couple of months of data.")),
       h("section", { class: "card" }, h("h2", {}, "Top merchants"), r.merchants.map((m) => h("div", { style: "margin-top:10px" },
         h("div", { style: "display:flex;justify-content:space-between;font-size:13px" }, h("span", {}, titleCase(m.name), h("span", { class: "muted" }, ` · ${m.visits} visits`)), h("b", { class: "num" }, short(m.total))),
         h("div", { class: "prog", style: "max-width:none;height:5px" }, h("div", { style: `width:${Math.round(m.total / r.merchants[0].total * 100)}%;background:${acc}` }))))),
       h("section", { class: "card", style: "flex:1 1 100%" }, h("h2", {}, "Useless but fun"),
         h("div", { style: "display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));column-gap:28px;margin-top:6px" },
           fact(money(f.coffee_total), `on coffee across ${f.coffee_count} visits. About ${Math.round(f.coffee_total / 5)} lattes.`),
-          fact(`${f.best_streak} days`, `your longest stretch without spending. Current streak: ${f.current_streak}.`),
+          favorite ? fact(`${favorite.visits}×`, `${titleCase(favorite.name)} is your regular. ${short(favorite.total)} total, ${money(favorite.total / favorite.visits)} a visit.`) : null,
           f.biggest ? fact(short(f.biggest.amount), `biggest single charge: ${titleCase(f.biggest.merchant)} on ${shortDate(f.biggest.date)}.`) : null,
-          f.common_count > 1 ? fact(money(f.common_amount), `your most common charge (${f.common_count} times). You know what it was.`) : null)))));
+          bigDay ? fact(short(bigDay[1]), `your priciest day: ${shortDate(bigDay[0])}.`) : null)))));
 });
 const fact = (big, text) => h("div", { class: "fact" }, h("b", { class: "num" }, big), h("span", {}, text));
 function donut(items, total, ramp) {
@@ -928,17 +931,27 @@ function weekdayChart(vals, acc) {
 }
 function netWorthBars(series) {
   if (!series.length) return h("p", { class: "muted small" }, "Link an account to see this.");
-  const vals = series.map((p) => p.value), max = Math.max(1, ...vals.map(Math.abs));
-  return [h("div", { class: "cols", style: "height:150px" }, series.map((p, i) => h("div", { title: `${monthName(p.month)}: ${money(p.value)}` },
-      h("span", { class: "val", style: `color:${p.value < 0 ? "var(--over)" : "var(--pos)"};--i:${i}` }, i % 3 === 2 || i === series.length - 1 ? kfmt(p.value) : ""),
-      h("span", { class: "b", style: `height:${Math.abs(p.value) / max * 80}%;background:${p.value < 0 ? "var(--over-bg)" : i === series.length - 1 ? "var(--pos)" : "var(--pos-border)"};--i:${i}` })))),
-    h("div", { class: "xl" }, series.map((p) => h("span", {}, monthName(p.month, "mon").slice(0, 1))))];
+  const vals = series.map((p) => p.value), n = vals.length;
+  const hi = Math.max(...vals), lo = Math.min(...vals), pad = (hi - lo) * 0.15 || Math.abs(hi) * 0.1 || 1;
+  const top = hi + pad, bot = lo - pad;
+  const pt = (v, i) => [(i + 0.5) / n * 100, (top - v) / (top - bot) * 100];
+  const pts = vals.map(pt), line = pts.map(([x, y]) => `${x},${y}`).join(" ");
+  const area = `${pts[0][0]},100 ${line} ${pts.at(-1)[0]},100`;
+  return [h("div", { style: "position:relative;height:150px;margin-top:22px;border-bottom:1px solid var(--line3)" },
+      s("svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none", width: "100%", height: "100%", style: "position:absolute;inset:0;overflow:visible", "aria-label": "Net worth by month", role: "img" },
+        s("polygon", { points: area, fill: "var(--pos-bg)" }),
+        s("polyline", { points: line, fill: "none", stroke: "var(--pos)", "stroke-width": 2, "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" })),
+      series.map((p, i) => { const [x, y] = pts[i], last = i === n - 1, show = last || i % 3 === 2;
+        return h("div", { title: `${monthName(p.month)}: ${money(p.value)}`, style: `position:absolute;left:${x}%;top:${y}%;transform:translate(-50%,-50%)` },
+          h("span", { style: `display:block;width:${last ? 9 : 6}px;height:${last ? 9 : 6}px;border-radius:50%;background:${p.value < 0 ? "var(--over)" : "var(--pos)"}` }),
+          show ? h("span", { class: "small num", style: `position:absolute;bottom:10px;left:50%;transform:translateX(-50%);white-space:nowrap;font-weight:600;font-size:10.5px;color:${p.value < 0 ? "var(--over)" : "var(--pos)"}` }, kfmt(p.value)) : null); })),
+    h("div", { class: "xl", style: "gap:0" }, series.map((p) => h("span", {}, monthName(p.month, "mon").slice(0, 1))))];
 }
 function heatmap(daily, start) {
   const vals = Object.values(daily).sort((a, b) => a - b);
   const q = (pp) => vals[Math.floor(pp * (vals.length - 1))] || 0;
   const cuts = [q(0.25), q(0.5), q(0.8)];
-  const colors = ["#221F1C", "rgba(var(--accent-rgb),.25)", "rgba(var(--accent-rgb),.5)", "var(--accent)", "#FDBA74"];
+  const colors = ["var(--line)", "rgba(var(--accent-rgb),.22)", "rgba(var(--accent-rgb),.45)", "rgba(var(--accent-rgb),.75)", "var(--accent)"];
   const d = new Date(start + "T00:00:00"), end = new Date();
   d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
   const cells = [];
@@ -952,9 +965,11 @@ function trendRow(t) {
   const v = t.values, mx = Math.max(...v), mn = Math.min(...v), span = mx - mn || 1;
   const prior = v.slice(0, -2), avg = prior.reduce((a, b) => a + b, 0) / Math.max(1, prior.length);
   const delta = avg ? Math.round((v.at(-2) - avg) / avg * 100) : 0;
+  const y = (x) => 21 - ((x - mn) / span) * 18, tone = delta > 0 ? "var(--over)" : "var(--pos)";
   return h("div", { class: "li" }, h("span", { style: "flex:1" }, t.name),
-    s("svg", { width: 90, height: 24, viewBox: "0 0 90 24", "aria-hidden": "true" },
-      s("polyline", { points: v.map((x, i) => `${i * 15},${21 - ((x - mn) / span) * 18}`).join(" "), fill: "none", stroke: "var(--accent)", "stroke-width": 1.8, "stroke-linejoin": "round" })),
+    s("svg", { width: 90, height: 24, viewBox: "0 0 90 24", "aria-hidden": "true", style: "overflow:visible" },
+      s("polyline", { points: v.map((x, i) => `${i * 15},${y(x)}`).join(" "), fill: "none", stroke: "var(--line3)", "stroke-width": 1.8, "stroke-linejoin": "round" }),
+      s("circle", { cx: (v.length - 2) * 15, cy: y(v.at(-2)), r: 3, fill: tone })),
     h("b", { class: delta > 0 ? "over" : "pos", style: "width:48px;text-align:right" }, (delta > 0 ? "+" : "") + delta + "%"));
 }
 
@@ -1007,7 +1022,7 @@ const viewSettings = run(async () => {
         h("p", { class: "muted" }, "Months before this are left out of the plan. What your accounts held on the 1st becomes your starting balance in Ready to Assign. Transactions and reports keep all history."),
         h("input", { class: "field", type: "month", value: cfg.budget_start || "", "aria-label": "Start budget from",
           onchange: run(async (e) => { await api("/api/settings", "PUT", { budget_start: e.target.value || null }); cfg.budget_start = e.target.value || null; state.plan = null; toast(e.target.value ? `Budget now starts ${monthName(e.target.value, "long")}.` : "Budget starts with your first transaction."); }) }),
-        cfg.budget_start ? null : h("p", { class: "muted", style: "font-size:12px" }, "Not set: starts with your first transaction.")),
+        h("p", { class: "muted", style: "font-size:12px" }, cfg.budget_start ? "To go back to the default, clear the month." : "Not set, so your budget starts with your first transaction. Most people leave this alone.")),
       h("section", { class: "card" }, h("div", { class: "sec" }, "Manual & tracking accounts"),
         h("p", { class: "muted" }, "Cash, Venmo, or anything your bank link misses. Loans and investments are tracked for net worth but stay out of the budget."),
         accounts.filter((a) => !a.item_id && a.id !== "manual").map((a) => h("div", { class: "li" },
