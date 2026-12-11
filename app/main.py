@@ -74,6 +74,7 @@ class PiggyBody(BaseModel):
     amount: float = Field(default=0, ge=0, le=1e9)
     release_amount: float | None = Field(default=None, ge=0, le=1e9)
     release_mode: str = "fixed"
+    category_id: int | None = None   # turn this existing category into the piggy bank
 
 
 class PiggyEditBody(BaseModel):
@@ -441,13 +442,21 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
     def add_piggy(body: PiggyBody):
         if body.release_mode not in ("fixed", "avg_spent"):
             raise HTTPException(400, "Unknown release option")
-        g = conn.execute("SELECT id FROM groups WHERE name = 'Savings' AND system = 0").fetchone()
-        gid = g["id"] if g else conn.execute("INSERT INTO groups (name, sort) VALUES ('Savings', -1)").lastrowid
-        cid = conn.execute("INSERT INTO categories (group_id, name, kind, reserve, release_amount, release_mode) "
-                           "VALUES (?, ?, 'budget', 1, ?, ?)", (gid, body.name.strip(), body.release_amount, body.release_mode)).lastrowid
+        if body.category_id is not None:
+            cur = conn.execute("SELECT id FROM categories WHERE id = ? AND kind = 'budget' AND reserve = 0", (body.category_id,)).fetchone()
+            if not cur:
+                raise HTTPException(404, "That category can't be a piggy bank")
+            cid = cur["id"]
+            conn.execute("UPDATE categories SET name = ?, reserve = 1, release_amount = ?, release_mode = ?, hidden = 0 WHERE id = ?",
+                         (body.name.strip(), body.release_amount, body.release_mode, cid))
+        else:
+            g = conn.execute("SELECT id FROM groups WHERE name = 'Savings' AND system = 0").fetchone()
+            gid = g["id"] if g else conn.execute("INSERT INTO groups (name, sort) VALUES ('Savings', -1)").lastrowid
+            cid = conn.execute("INSERT INTO categories (group_id, name, kind, reserve, release_amount, release_mode) "
+                               "VALUES (?, ?, 'budget', 1, ?, ?)", (gid, body.name.strip(), body.release_amount, body.release_mode)).lastrowid
         m = budget.this_month()
         # this month's allowance comes out of what you put in, so mark it released now
-        conn.execute("INSERT INTO reserve_releases VALUES (?, ?, 0)", (m, cid))
+        conn.execute("INSERT OR IGNORE INTO reserve_releases VALUES (?, ?, 0)", (m, cid))
         conn.commit()
         if body.amount:
             budget.move(conn, m, None, cid, body.amount)

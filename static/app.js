@@ -459,16 +459,22 @@ function runwayCard(p) {
 function piggySetupSheet() {
   const p = state.plan;
   const name = h("input", { class: "field", value: "Internship Piggy Bank", "aria-label": "Name" });
+  const candidates = p.groups.flatMap((g) => g.categories).filter((c) => c.kind === "budget" && !c.reserve && c.available > 0).sort((a, b) => b.available - a.available);
+  const from = h("select", { class: "field", "aria-label": "Piggy bank category" }, h("option", { value: "" }, "A new category"),
+    candidates.map((c, i) => h("option", { value: c.id, selected: i === 0 && c.available >= 1000 }, `${c.name} (${money(c.available)})`)));
   const amt = h("input", { class: "field num", inputmode: "decimal", placeholder: "How much to put in", value: p.ready_to_assign > 0 ? p.ready_to_assign.toFixed(2) : "" });
+  const amtLbl = h("label", { class: "lbl" }, "Starting amount (from Ready to Assign)");
+  const syncFrom = () => { const existing = !!from.value; amtLbl.textContent = existing ? "Add from Ready to Assign (optional)" : "Starting amount (from Ready to Assign)"; if (existing) amt.value = ""; };
+  from.onchange = syncFrom; syncFrom();
   const mode = h("select", { class: "field" }, h("option", { value: "fixed" }, "Pay me a set amount each month"), h("option", { value: "avg_spent" }, "Pay me what I usually spend"));
   const rel = h("input", { class: "field num", inputmode: "decimal", placeholder: "Monthly allowance", value: p.auto_totals.avg_spent ? Math.round(p.auto_totals.avg_spent) : "" });
   mode.onchange = () => rel.classList.toggle("hidden", mode.value !== "fixed");
   openSheet(sheetHead("Set up a piggy bank", "Money here stays out of Ready to Assign. On the 1st of each month your allowance moves into Ready to Assign."),
-    h("label", { class: "lbl" }, "Name"), name, h("label", { class: "lbl" }, "Starting amount (from Ready to Assign)"), amt,
+    h("label", { class: "lbl" }, "Use"), from, h("label", { class: "lbl" }, "Name"), name, amtLbl, amt,
     h("label", { class: "lbl" }, "Allowance"), mode, rel,
     h("button", { class: "btn primary wide", onclick: run(async () => {
       state.plan = await api("/api/piggy", "POST", { name: name.value.trim() || "Internship Piggy Bank", amount: Math.max(0, parseMoney(amt.value)),
-        release_amount: mode.value === "fixed" ? Math.max(0, parseMoney(rel.value)) : null, release_mode: mode.value });
+        release_amount: mode.value === "fixed" ? Math.max(0, parseMoney(rel.value)) : null, release_mode: mode.value, category_id: from.value ? Number(from.value) : null });
       await loadCats(); closeSheet(); drawPlan(); toast("Piggy bank ready. This month is already funded; your first allowance arrives next month.");
     }) }, "Create piggy bank"));
 }

@@ -594,6 +594,23 @@ def test_opening_balance_start_month_and_piggy_bank(env):
     assert piggy["available"] == 3000
 
 
+
+def test_existing_category_becomes_piggy_bank(env):
+    client, *_ = env
+    login(client)
+    m = month()
+    ids = cat_ids(client)
+    client.post("/api/transactions", headers=H, json={"date": m + "-01", "payee": "Summer pay", "amount": 6000, "category_id": ids["Ready to Assign"]})
+    client.put(f"/api/plan/{m}/{ids['Travel']}", headers=H, json={"amount": 5000})
+    p = client.post("/api/piggy", headers=H, json={"category_id": ids["Travel"], "release_amount": 500}).json()
+    piggy = next(c for g in p["groups"] for c in g["categories"] if c["reserve"])
+    assert piggy["id"] == ids["Travel"] and piggy["name"] == "Internship Piggy Bank" and piggy["available"] == 5000
+    assert p["ready_to_assign"] == 1000 and p["runway"]["months"] == 10.0
+    assert client.post("/api/piggy", headers=H, json={"category_id": ids["Travel"]}).status_code == 404   # already one
+    from app import db as dbmod
+    conn = dbmod.connect(env[2].db_path)
+    assert budget.release_reserves(conn, budget.add_months(m, 1)) == 500
+
 def test_friends_owe_me(env):
     client, *_ = env
     login(client)
