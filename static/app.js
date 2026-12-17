@@ -717,43 +717,219 @@ const viewTx = run(async (rowsOnly = false) => {
 const unsure = (t) => !!t.review;
 const payeeOf = (t) => t.payee_name || titleCase(t.merchant);
 
-// one-at-a-time review: Enter keeps the guess, 1-6 pick a common category, S skips, Esc stops
+// swipe review: a card per charge. Swipe right (or Approve) to file it, left (or Skip) to come back to it later.
+// Keys: Enter or → approves, S or ← skips, 1-6 pick a category, Z undoes, Esc closes.
 async function reviewQueue(items) {
   if (!state.cats) await loadCats();
-  const recent = await api("/api/transactions?days=120&limit=1000");
-  const counts = {};
-  for (const r of recent) if (r.category_id && r.kind === "budget") counts[r.category_id] = (counts[r.category_id] || 0) + 1;
+  const [recent, plan] = await Promise.all([api("/api/transactions?days=180&limit=2000"), api(`/api/plan?month=${todayMonth()}`)]);
   const byId = Object.fromEntries(state.cats.categories.map((c) => [c.id, c]));
-  const common = Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([id]) => byId[id]).filter((c) => c && !c.hidden);
-  let i = 0, done = 0;
-  const finish = () => { document.removeEventListener("keydown", onKey); closeSheet(); viewTx(true); if (done) toast(`Reviewed ${done}.`); };
-  const advance = () => { i++; i < items.length ? show() : finish(); };
-  const keep = (t) => run(async () => { await api(`/api/transactions/${encodeURIComponent(t.id)}/confirm`, "POST"); done++; advance(); });
-  const pick = (t, c) => run(async () => { await api(`/api/transactions/${encodeURIComponent(t.id)}`, "PATCH", { category_id: c.id }); done++; advance(); });
-  let picks = [], cur = null;
-  function show() {
-    cur = items[i];
-    const t = cur;
-    picks = [...(t.category_id && byId[t.category_id] ? [byId[t.category_id]] : []), ...common.filter((c) => c.id !== t.category_id)].slice(0, 6);
-    openSheet(sheetHead(payeeOf(t), `${i + 1} of ${items.length} · ${shortDate(t.date)} · ${money(t.amount)} · ${t.account}`),
-      t.description && t.description.toUpperCase() !== t.merchant ? h("p", { class: "muted" }, t.description) : null,
-      t.category_id ? h("button", { class: "btn primary wide", onclick: keep(t) }, `Looks right: ${t.category}  (Enter)`) : null,
-      h("div", { class: "opts" }, picks.map((c, k) => h("button", { class: "opt", onclick: pick(t, c) }, h("span", {}, c.name), h("span", { class: "muted" }, isDesk() ? String(k + 1) : "")))),
-      h("div", { class: "row2" },
-        h("button", { class: "btn", onclick: () => { document.removeEventListener("keydown", onKey); pickerSheet(t); } }, "Other category…"),
-        h("button", { class: "btn", onclick: advance }, "Skip (S)")),
-      h("button", { class: "btn wide", onclick: finish }, "Done for now"));
+  const avail = Object.fromEntries(plan.groups.flatMap((g) => g.categories).map((c) => [c.id, c.available]));
+  const usable = (c) => c && !c.hidden && (c.kind === "budget" || c.kind === "income");
+  const counts = {}, byMerchant = {};
+  for (const r of recent) {
+    if (!r.category_id || r.review || !usable(byId[r.category_id])) continue;
+    counts[r.category_id] = (counts[r.category_id] || 0) + 1;
+    ((byMerchant[r.merchant] ||= {})[r.category_id] = (byMerchant[r.merchant][r.category_id] || 0) + 1);
+  }
+  const common = Object.entries(counts).sort((x, y) => y[1] - x[1]).map(([id]) => byId[id]);
+  const income = state.cats.categories.find((c) => c.kind === "income");
+  const suggest = (t) => {
+    const mine = Object.entries(byMerchant[t.merchant] || {}).sort((x, y) => y[1] - x[1]).map(([id]) => byId[id]);
+    const guess = t.category_id && usable(byId[t.category_id]) ? [byId[t.category_id]] : [];
+    const list = [...guess, ...(t.amount > 0 && income ? [income] : []), ...mine, ...common];
+    return list.filter((c, k) => usable(c) && list.findIndex((x) => x.id === c.id) === k).slice(0, 6);
+  };
+
+  const queue = [...items], undo = [], picked = {};
+  let done = 0, busy = false, enterFrom = 0;
+  const root = h("div", { class: "swipe", role: "dialog", "aria-label": "Review transactions" });
+  document.body.append(root);
+  const close = () => { document.removeEventListener("keydown", onKey); root.remove(); viewTx(true); if (done) toast(`Reviewed ${done}.`); };
+  const ready = (t) => !!(picked[t.id] ?? t.category_id);
+  const limit = () => Math.min(130, root.clientWidth * 0.3);       // drag this far left or right to fill the ring
+  const RING = 2 * Math.PI * 15;
+
+  // the tint, ring and label follow left/right distance only; up/down just moves the card
+  function progress(el, dx, t) {
+    const p = Math.min(1, Math.abs(dx) / limit()), right = dx > 0, ok = el.querySelector(".sover.ok"), sk = el.querySelector(".sover.skip");
+    const shown = right && !ready(t) ? Math.min(p, 0.55) : p;
+    for (const [o, on] of [[ok, right], [sk, !right]]) {
+      o.style.opacity = on ? Math.min(1, shown * 1.15) : 0;
+      o.querySelector(".ring").style.strokeDashoffset = on ? RING * (1 - shown) : RING;
+      const full = on && shown >= 1;
+      if (full && !o.classList.contains("full") && navigator.vibrate) navigator.vibrate(12);
+      o.classList.toggle("full", full);
+    }
+    ok.querySelector("span").textContent = ready(t) ? "Approve" : "Pick a category";
+    const next = root.querySelector(".scard.next");
+    if (next) next.style.transform = `scale(${0.95 + 0.05 * p}) translateY(${12 * (1 - p)}px)`;
+    return shown;
+  }
+
+  async function act(kind, t, el, motion = {}) {
+    if (busy) return;
+    if (kind === "approve" && !ready(t)) { toast("Pick a category first."); return springBack(el); }
+    busy = true;
+    const dir = kind === "approve" ? 1 : -1, W = root.clientWidth;
+    const { dx = 0, dy = 0, vx = 0, vy = 0, tilt = 1 } = motion;
+    if (!motion.dragged) progress(el, dir * limit(), t);
+    const fx = dir * (W + el.offsetWidth) * 0.9 + vx * 120, fy = dy + vy * 260;
+    el.style.transition = `transform ${motion.dragged ? 0.3 : 0.38}s cubic-bezier(.25,.7,.35,1)`;
+    el.style.transform = `translate(${fx}px, ${fy}px) rotate(${dir * tilt * 22}deg)`;
+    const next = root.querySelector(".scard.next");
+    if (next) { next.style.transition = "transform .3s var(--ease)"; next.style.transform = "none"; }
+    const cid = picked[t.id] ?? t.category_id;
+    try {
+      const save = kind !== "approve" ? null : cid === t.category_id ? api(`/api/transactions/${encodeURIComponent(t.id)}/confirm`, "POST")
+        : api(`/api/transactions/${encodeURIComponent(t.id)}`, "PATCH", { category_id: cid });
+      await Promise.all([save, new Promise((r) => setTimeout(r, 260))]);
+      if (kind === "approve") { done++; queue.shift(); } else queue.push(queue.shift());
+      undo.push({ kind, t });
+    } catch (e) { toast(e.message); }
+    busy = false; draw();
+  }
+  function springBack(el) {
+    el.style.transition = "transform .5s cubic-bezier(.2,1.5,.4,1)";
+    el.style.transform = "";
+    el.querySelectorAll(".sover").forEach((o) => { o.style.transition = "opacity .25s ease"; o.style.opacity = 0; o.classList.remove("full");
+      o.querySelector(".ring").style.strokeDashoffset = RING; });
+    const next = root.querySelector(".scard.next");
+    if (next) { next.style.transition = "transform .4s var(--ease)"; next.style.transform = ""; }
+  }
+  const undoLast = run(async () => {
+    const u = undo.pop(); if (!u || busy) return;
+    if (u.kind === "approve") { await api(`/api/transactions/${encodeURIComponent(u.t.id)}/unreview`, "POST"); done--; queue.unshift(u.t); }
+    else { const k = queue.lastIndexOf(u.t); if (k >= 0) queue.splice(k, 1); queue.unshift(u.t); }
+    enterFrom = u.kind === "approve" ? 1 : -1;     // it comes back from the side it left
+    draw();
+  });
+
+  const overlay = (kind, label) => h("div", { class: "sover " + kind, "aria-hidden": "true" }, h("div", { class: "sbadge" },
+    s("svg", { viewBox: "0 0 36 36", width: 42, height: 42 },
+      s("circle", { class: "dot", cx: 18, cy: 18, r: 15 }),
+      s("circle", { cx: 18, cy: 18, r: 15, fill: "none", stroke: "rgba(255,255,255,.35)", "stroke-width": 2.4 }),
+      s("circle", { class: "ring", cx: 18, cy: 18, r: 15, fill: "none", stroke: "#fff", "stroke-width": 2.4, "stroke-linecap": "round",
+        "stroke-dasharray": RING, "stroke-dashoffset": RING, transform: "rotate(-90 18 18)" }),
+      s("path", { class: "mark", d: kind === "ok" ? "M11.5 18.5l4.3 4.3 8.7-9.3" : "M13.5 13.5l9 9M22.5 13.5l-9 9", fill: "none", "stroke-width": 2.6, "stroke-linecap": "round", "stroke-linejoin": "round" })),
+    h("span", {}, label)));
+
+  function card(t, top) {
+    const cid = picked[t.id] ?? t.category_id;
+    const chips = suggest(t);
+    if (cid && !chips.some((c) => c.id === cid) && byId[cid]) chips.unshift(byId[cid]);
+    const memo = h("input", { class: "memo", placeholder: "Add a memo", value: t.memo || "", "aria-label": "Memo",
+      onpointerdown: (e) => e.stopPropagation(), onchange: run(async (e) => { await api(`/api/transactions/${encodeURIComponent(t.id)}`, "PATCH", { memo: e.target.value }); t.memo = e.target.value; }) });
+    const el = h("div", { class: "scard" + (top ? " top" : " next") + (t.amount > 0 ? " in" : "") },
+      h("div", { class: "shead" },
+        h("div", { class: "small", style: "opacity:.85" }, t.last_four ? `${t.account} ··${t.last_four}` : t.account),
+        h("div", { class: "small", style: "opacity:.85;margin-top:6px" }, new Date(t.date + "T00:00:00").toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" }),
+          t.status === "pending" ? " · Pending" : ""),
+        h("div", { class: "samt num" }, (t.amount > 0 ? "+" : "") + money(t.amount)),
+        h("div", { class: "spayee" }, payeeOf(t)),
+        t.description && t.description.toUpperCase() !== t.merchant ? h("div", { class: "small", style: "opacity:.7;margin-top:2px" }, t.description) : null),
+      h("div", { class: "sbody" },
+        h("div", { class: "chips" }, chips.map((c, k) => h("button", { class: "chip" + (c.id === cid ? " on" : ""), "aria-pressed": String(c.id === cid),
+            onclick: (e) => { picked[t.id] = c.id; const me = e.currentTarget;
+              me.parentNode.querySelectorAll(".chip").forEach((x) => { x.classList.toggle("on", x === me); x.setAttribute("aria-pressed", String(x === me)); });
+              const ab = root.querySelector(".sbtns .primary"); if (ab) ab.disabled = false; } },
+            c.kind === "income" ? "Ready to Assign" : c.name, isDesk() ? h("span", { class: "muted", style: "margin-left:6px;font-size:11px" }, String(k + 1)) : null)),
+          h("button", { class: "chip", onclick: () => otherList(t) }, "🔍 Other")),
+        memo),
+      overlay("ok", "Approve"), overlay("skip", "Skip for now"));
+    if (top) drag(el, t);
+    return el;
+  }
+
+  // free drag: the card follows the finger in both directions and tilts around where you grabbed it.
+  // A tap (under 6px of movement) still reaches the chip under your finger.
+  function drag(el, t) {
+    let start = null, moved = false, dx = 0, dy = 0, tilt = 1, hist = [];
+    el.onpointerdown = (e) => {
+      if (busy || e.button > 0) return;
+      const r = el.getBoundingClientRect();
+      start = { x: e.clientX, y: e.clientY, id: e.pointerId }; moved = false; dx = dy = 0; hist = [{ x: e.clientX, y: e.clientY, t: e.timeStamp }];
+      tilt = e.clientY - r.top > r.height * 0.6 ? -1 : 1;
+    };
+    el.onpointermove = (e) => {
+      if (!start || e.pointerId !== start.id) return;
+      dx = e.clientX - start.x; dy = e.clientY - start.y;
+      if (!moved) {
+        if (Math.hypot(dx, dy) < 6) return;
+        moved = true; el.setPointerCapture(e.pointerId); el.classList.add("dragging");
+        el.style.transition = "none"; el.querySelectorAll(".sover").forEach((o) => (o.style.transition = "none"));
+        const next = root.querySelector(".scard.next"); if (next) next.style.transition = "none";
+      }
+      hist.push({ x: e.clientX, y: e.clientY, t: e.timeStamp }); if (hist.length > 6) hist.shift();
+      el.style.transform = `translate(${dx}px, ${dy}px) rotate(${tilt * dx / root.clientWidth * 16}deg)`;
+      progress(el, dx, t);
+    };
+    const end = (e) => {
+      if (!start || e.pointerId !== start.id) return;
+      start = null; el.classList.remove("dragging");
+      if (!moved) return;
+      const a = hist[0], b = hist[hist.length - 1], dt = Math.max(1, b.t - a.t);
+      const vx = (b.x - a.x) / dt, vy = (b.y - a.y) / dt;          // px per ms
+      const flick = Math.abs(vx) > 0.6 && Math.abs(dx) > 40 && Math.sign(vx) === Math.sign(dx);
+      if (Math.abs(dx) >= limit() || flick) return act(dx > 0 ? "approve" : "skip", t, el, { dragged: true, dx, dy, vx, vy, tilt });
+      springBack(el);
+    };
+    el.onpointerup = end; el.onpointercancel = end;
+  }
+
+  function otherList(t) {
+    const cid = picked[t.id] ?? t.category_id;
+    const opt = (c) => h("button", { class: "opt" + (c.id === cid ? " on" : ""), "data-name": c.name.toLowerCase(), onclick: () => { picked[t.id] = c.id; draw(); } },
+      h("span", {}, c.kind === "income" ? "Ready to Assign" : c.name), avail[c.id] != null && c.kind === "budget" ? h("span", { class: "num " + (avail[c.id] < 0 ? "over" : "muted") }, money(avail[c.id])) : null);
+    const groups = state.cats.groups.map((g) => [g, state.cats.categories.filter((c) => c.group_id === g.id && c.kind === "budget" && !c.hidden)]).filter(([, k]) => k.length);
+    const list = h("div", { class: "opts" },
+      h("div", { class: "optsec" }, h("div", { class: "optg" }, "Suggested"), suggest(t).map(opt)),
+      income ? h("div", { class: "optsec" }, h("div", { class: "optg" }, "Inflow"), opt(income)) : null,
+      groups.map(([g, kids]) => h("div", { class: "optsec" }, h("div", { class: "optg" }, g.name), kids.map(opt))));
+    const search = h("input", { class: "field", type: "search", placeholder: "Search categories", "aria-label": "Search categories", oninput: () => {
+      const q = search.value.trim().toLowerCase();
+      list.querySelectorAll(".opt").forEach((o) => o.classList.toggle("hidden", !!q && !o.dataset.name.includes(q)));
+      list.querySelectorAll(".optsec").forEach((sec) => sec.classList.toggle("hidden", !sec.querySelector(".opt:not(.hidden)")));
+    } });
+    root.replaceChildren(h("div", { class: "sbar" }, h("button", { class: "tabb", "aria-label": "Back", onclick: draw }, "←"), h("b", {}, "Category"), h("span", {})),
+      h("div", { class: "spick" }, search, list));
+    search.focus();
+  }
+
+  function draw() {
+    const bar = h("div", { class: "sbar" },
+      h("button", { class: "tabb", "aria-label": "Close", onclick: close }, "←"),
+      h("b", {}, queue.length ? `${queue.length} to go` : "All caught up"),
+      h("button", { class: "btn", disabled: !undo.length, onclick: undoLast }, "Undo"));
+    if (!queue.length) {
+      root.replaceChildren(bar, h("div", { class: "sdone" }, h("div", { style: "font-size:44px" }, "🎉"), h("h2", {}, "All caught up"),
+        h("p", { class: "muted" }, done ? `You reviewed ${done}.` : "Nothing to review."), h("button", { class: "btn primary", onclick: close }, "Done")));
+      return;
+    }
+    const t = queue[0], top = card(t, true);
+    root.replaceChildren(bar,
+      h("div", { class: "sstack" }, queue[1] ? card(queue[1], false) : null, top),
+      h("div", { class: "sbtns" }, h("button", { class: "btn", onclick: () => act("skip", t, root.querySelector(".scard.top")) }, "Skip for now"),
+        h("button", { class: "btn primary", disabled: !ready(t), onclick: () => act("approve", t, root.querySelector(".scard.top")) }, "Approve")));
+    if (enterFrom) {
+      const from = enterFrom; enterFrom = 0;
+      top.style.animation = "none"; top.style.transition = "none";
+      top.style.transform = `translate(${from * root.clientWidth}px, 0) rotate(${from * 16}deg)`;
+      requestAnimationFrame(() => requestAnimationFrame(() => { top.style.transition = "transform .42s cubic-bezier(.2,1.1,.35,1)"; top.style.transform = ""; }));
+    }
   }
   function onKey(e) {
-    if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) || !cur) return;
-    if (e.key === "Escape") return finish();
-    if (e.key === "Enter" && cur.category_id) { e.preventDefault(); return keep(cur)(); }
-    if (e.key.toLowerCase() === "s") return advance();
-    const n = +e.key;
-    if (n >= 1 && n <= picks.length) pick(cur, picks[n - 1])();
+    if (/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) || $("#sheet").classList.contains("show")) return;
+    const t = queue[0], el = root.querySelector(".scard.top");
+    if (e.key === "Escape") return el ? close() : draw();
+    if (!t || !el) return;
+    if (e.key === "Enter" || e.key === "ArrowRight") { e.preventDefault(); return act("approve", t, el); }
+    if (e.key.toLowerCase() === "s" || e.key === "ArrowLeft") return act("skip", t, el);
+    if (e.key.toLowerCase() === "z") return undoLast();
+    const n = +e.key, chips = el.querySelectorAll(".chips .chip");
+    if (n >= 1 && n < chips.length) chips[n - 1].click();
   }
   document.addEventListener("keydown", onKey);
-  show();
+  draw();
 }
 function tagFor(t) {
   if (!t.category_id) return h("button", { class: "tag none", onclick: () => pickerSheet(t) }, "Needs a category");

@@ -740,6 +740,13 @@ def create_app(settings: Settings | None = None, plaid: PlaidClient | None = Non
         conn.commit()
         return {"ok": True}
 
+    @app.post("/api/transactions/{tx_id}/unreview", dependencies=auth)
+    def unreview_transaction(tx_id: str):
+        """Undo a review: back to BurnRate's guess and back in the review list."""
+        conn.execute("UPDATE transactions SET category_id = NULL, needs_review = 1 WHERE id = ? AND manual = 0", (tx_id,))
+        conn.commit()
+        return {"ok": True}
+
     @app.patch("/api/transactions/{tx_id}", dependencies=auth)
     def edit_transaction(tx_id: str, body: TxEditBody):
         row = conn.execute("SELECT merchant FROM transactions WHERE id = ?", (tx_id,)).fetchone()

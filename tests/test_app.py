@@ -705,3 +705,19 @@ def test_ynab_import(env):
     assert client.post("/api/import/ynab", headers=H, json=body).json()["history_added"] == 0
     old = [x for x in txs(client, days=3650).values() if x["date"] == "2026-04-02"]
     assert len(old) == 1 and old[0]["category"] == "Dining Out" and old[0]["amount"] == -4.5
+
+
+def test_unreview_puts_charge_back_in_review(env):
+    from tests.fake_plaid import _tx
+    client, state, _ = env
+    login(client)
+    link(client)
+    state["added"] = [_tx(50, 0, "ZXQ HOLDINGS 8812", 42.0)]
+    client.post("/api/sync", headers=H)
+    t = next(r for r in client.get("/api/transactions?review=true&days=3650").json() if r["id"] == "txn_50")
+    ids = cat_ids(client)
+    client.patch(f"/api/transactions/{t['id']}", headers=H, json={"category_id": ids["Groceries"]})
+    assert t["id"] not in [r["id"] for r in client.get("/api/transactions?review=true&days=3650").json()]
+    assert client.post(f"/api/transactions/{t['id']}/unreview", headers=H).status_code == 200
+    back = next(r for r in client.get("/api/transactions?review=true&days=3650").json() if r["id"] == t["id"])
+    assert back["category_id"] == t["category_id"]
